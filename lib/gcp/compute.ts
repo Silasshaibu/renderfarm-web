@@ -1,3 +1,5 @@
+import { scheduled, enqueue } from '@/lib/gcp/queue'
+import { sql } from '@/lib/db'
 import { computeClient, GCP_PROJECT, GCP_ZONE, RENDER_IMAGE, GCP_BUCKET } from './clients'
 
 export interface RenderTaskConfig {
@@ -10,6 +12,7 @@ export interface RenderTaskConfig {
   preemptible : boolean
   software    : string   // e.g. 'blender-4-1' — maps to /opt/blender/blender-4-1/blender
   // Legacy single-frame compat — derived from startFrame when not provided
+  attempt?: number
   frameNumber?: number
 }
 
@@ -113,13 +116,23 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
 
   return `#!/bin/bash
 set -e
+# Clean up failed startup/render attempts as well as successful renders.
+cleanup_worker() {
+  local meta=http://metadata.google.internal/computeMetadata/v1/instance
+  local name=$(curl -fsS --max-time 10 "$meta/name" -H "Metadata-Flavor: Google")
+  local zone=$(curl -fsS --max-time 10 "$meta/zone" -H "Metadata-Flavor: Google" | awk -F/ '{print $NF}')
+  if [ -n "$name" ] && [ -n "$zone" ]; then
+    gcloud compute instances delete "$name" --zone="$zone" --quiet
+  fi
+}
+trap cleanup_worker EXIT
 ${gpuInit}
 # ── 1. Signal render start (retry up to 5×, never abort render if it fails) ───
 for _i in 1 2 3 4 5; do
   _r=$(curl -s -o /dev/null -w "%{http_code}" -X POST ${appUrl}/api/gcp/task-start \\
     -H "Content-Type: application/json" \\
     -H "Authorization: Bearer ${internalSecret}" \\
-    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"startFrame":${startFrame},"endFrame":${endFrame}}')
+    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"attempt":${config.attempt ?? 0},"startFrame":${startFrame},"endFrame":${endFrame}}')
   [ "$_r" = "200" ] && break
   echo "task-start attempt $_i failed (HTTP $_r), retrying in 3s..."
   sleep 3
@@ -206,7 +219,7 @@ for _i in 1 2 3 4 5; do
   _r=$(curl -s -o /dev/null -w "%{http_code}" -X POST ${appUrl}/api/gcp/task-complete \\
     -H "Content-Type: application/json" \\
     -H "Authorization: Bearer ${internalSecret}" \\
-    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"startFrame":${startFrame},"endFrame":${endFrame},"status":"complete","machineType":"${config.machineType}"}')
+    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"attempt":${config.attempt ?? 0},"startFrame":${startFrame},"endFrame":${endFrame},"status":"complete","machineType":"${config.machineType}"}')
   [ "$_r" = "200" ] && break
   echo "task-complete attempt $_i failed (HTTP $_r), retrying in 3s..."
   sleep 3
@@ -217,9 +230,6 @@ rm -f "${localScene}"
 rm -rf "${localOutput}"
 
 # ── 7. Self-delete this VM (billing stops immediately) ────────────────────────
-INSTANCE_NAME=$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/name" -H "Metadata-Flavor: Google")
-ZONE=$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/zone" -H "Metadata-Flavor: Google" | awk -F/ '{print $NF}')
-gcloud compute instances delete "$INSTANCE_NAME" --zone="$ZONE" --quiet
 `
 }
 
@@ -232,7 +242,7 @@ export async function spawnRenderVM(
   appUrl: string,
   internalSecret: string
 ): Promise<string> {
-  const vmName = `render-${config.jobId.slice(0, 8)}-c${config.chunkIndex}`.toLowerCase()
+  const vmName = `render-${config.attempt ? config.jobId : config.jobId.slice(0, 8)}-c${config.chunkIndex}`.toLowerCase()
 
   const resolved    = MACHINE_TYPE_MAP[config.machineType]
   const gcpType     = resolved?.gcpType    ?? config.machineType
@@ -275,7 +285,8 @@ export async function spawnRenderVM(
     },
 
     labels: {
-      'job-id'     : config.jobId.slice(0, 8),
+      'job-id'     : config.attempt ? config.jobId : config.jobId.slice(0, 8),
+      'attempt'    : String(config.attempt ?? 0),
       'chunk'      : String(config.chunkIndex),
       'start-frame': String(config.startFrame),
       'end-frame'  : String(config.endFrame),
@@ -312,6 +323,10 @@ export async function spawnChunkVMs(
   internalSecret: string,
   software      : string  = 'blender-4-1',
 ): Promise<string[]> {
+  if (scheduled()) {
+    await enqueue(sql, jobId, chunks.map(c => c.index), { gcsScenePath, machineType, preemptible, software })
+    return []
+  }
   const vmNames = await Promise.all(
     chunks.map(chunk =>
       spawnRenderVM(

@@ -1,3 +1,4 @@
+import { scheduled, enqueue } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -19,10 +20,25 @@ export async function POST(
   if (!rows.length) return NextResponse.json({ message: 'Job not found' }, { status: 404 })
 
   const job          = rows[0] as Record<string, unknown>
+  if (!user.isAdmin && String(job.user_id) !== String(user.sub)) {
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
+  }
   const gcsScenePath = job.gcs_scene_path as string
 
   if (!gcsScenePath) {
     return NextResponse.json({ message: 'No scene file — cannot start rendering' }, { status: 400 })
+  }
+
+  if (scheduled()) {
+    const manifest = (job.manifest ?? {}) as Record<string, unknown>
+    const tasks = await sql`SELECT frame_index FROM tasks WHERE job_id=${job.id} AND status IN ('pending','queued')`
+    if (!tasks.length) return NextResponse.json({ message: 'No pending tasks. Approve held scouts separately or resubmit with a task plan.' }, { status: 409 })
+    await enqueue(sql, String(job.id), tasks.map(t => Number(t.frame_index)), {
+      gcsScenePath, machineType: manifest.machine_type ?? 'n1-standard-4',
+      preemptible: manifest.preemptible ?? true, software: job.software ?? 'blender-4-1'
+    })
+    await sql`UPDATE jobs SET status='pending', updated_at=NOW() WHERE id=${job.id} AND status IN ('holding','queued','pending')`
+    return NextResponse.json({ ok: true, queued: tasks.length })
   }
 
   // All frames in this job

@@ -1,3 +1,4 @@
+import { scheduled, enqueue } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -34,6 +35,9 @@ export async function POST(req: NextRequest, context: Context) {
   if (!jobRows.length) return NextResponse.json({ message: 'Job not found' }, { status: 404 })
 
   const job          = jobRows[0] as Record<string, unknown>
+  if (!user.isAdmin && String(job.user_id) !== String(user.sub)) {
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
+  }
   const gcsScenePath = job.gcs_scene_path as string
 
   if (!gcsScenePath) {
@@ -102,6 +106,10 @@ export async function POST(req: NextRequest, context: Context) {
   const appUrl      = process.env.NEXT_PUBLIC_APP_URL    ?? 'https://renderfarm-web.vercel.app'
 
   try {
+    if (scheduled()) {
+      await enqueue(sql, String(job.id), [frameIndex], { gcsScenePath, machineType, preemptible, software })
+      return NextResponse.json({ ok: true, queued: true, frameNumber, startFrame, endFrame })
+    }
     const vmName = await spawnRenderVM(
       {
         jobId:        String(job.id),

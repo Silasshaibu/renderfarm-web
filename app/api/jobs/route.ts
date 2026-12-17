@@ -1,3 +1,4 @@
+import { scheduled } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -174,7 +175,7 @@ export async function POST(req: NextRequest) {
       chunks = planCloudTasks(data.frames ?? '1-1', Number(data.chunk_size ?? data.manifest?.chunk_size ?? 1), enabled, expr)
       const cap = Number(process.env.GCP_MAX_INITIAL_VMS ?? 8)
       const requested = enabled ? chunks.filter(c => c.isScout).length : chunks.length
-      if (!Number.isSafeInteger(cap) || cap < 1 || requested > cap) {
+      if (!scheduled() && (!Number.isSafeInteger(cap) || cap < 1 || requested > cap)) {
         throw Error('Initial launch of ' + requested + ' VMs exceeds the configured limit (' + cap + '). Use scouts or larger chunks.')
       }
     } catch (e) {
@@ -232,6 +233,10 @@ export async function POST(req: NextRequest) {
   }
   if (data.use_scout_frames !== undefined && manifestObj.use_scout_frames === undefined) {
     manifestObj.use_scout_frames = data.use_scout_frames
+  }
+  if (data.gcs_scene_path) {
+    manifestObj.machine_type = data.machine_type || 'n1-standard-4'
+    manifestObj.preemptible = data.preemptible ?? true
   }
   const manifest           = JSON.stringify(manifestObj)
   const assetsTotal        = data.assets_total    ?? 0
@@ -451,7 +456,7 @@ export async function POST(req: NextRequest) {
       // Update status to running BEFORE spawning VMs so it's always correct
       await sql`
         UPDATE jobs
-        SET status      = 'running',
+        SET status      = ${scheduled() ? 'pending' : 'running'},
             held_frames = '[]'::jsonb,
             updated_at  = NOW()
         WHERE id = ${job.id}

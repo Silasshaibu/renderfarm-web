@@ -1,3 +1,4 @@
+import { scheduled } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { sql, initDB } from '@/lib/db'
 import { INTERNAL_SECRET } from '@/lib/gcp/clients'
@@ -11,7 +12,7 @@ import { sendJobNotification, ensureNotificationSchema } from '@/lib/notificatio
 // Protected by the internal secret — only our VMs can call this.
 export async function POST(req: NextRequest) {
   const auth = req.headers.get('Authorization')
-  if (auth !== `Bearer ${INTERNAL_SECRET}`) {
+  if (!INTERNAL_SECRET || auth !== `Bearer ${INTERNAL_SECRET}`) {
     return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
   }
 
@@ -54,6 +55,7 @@ export async function POST(req: NextRequest) {
   }
 
   const body = await req.json() as {
+    attempt?: number
     jobId:        string
     status:       string
     chunkIndex?:  number
@@ -82,14 +84,23 @@ export async function POST(req: NextRequest) {
   const durationSec = startedAt ? (Date.now() - new Date(startedAt).getTime()) / 1000 : 0
   const costUsd     = calcTaskCost(machineType, durationSec)
 
-  await sql`
+  if (scheduled()) {
+    const [worker] = await sql`SELECT attempts FROM render_queue
+      WHERE job_id=${jobIdInt} AND idx=${chunkIndex} AND slot IS NOT NULL AND attempts=${body.attempt ?? 0}`
+    if (!worker) return NextResponse.json({ ignored: true })
+  }
+
+  const changed = await sql`
     INSERT INTO tasks (job_id, frame_index, frame_number, chunk_index, start_frame, end_frame, status, completed_at, cost_usd)
     VALUES (${jobIdInt}, ${chunkIndex}, ${startFrame}, ${chunkIndex}, ${startFrame}, ${endFrame}, ${status}, NOW(), ${costUsd})
     ON CONFLICT (job_id, frame_index)
     DO UPDATE SET status = ${status}, completed_at = NOW(), cost_usd = ${costUsd},
       start_frame = COALESCE(tasks.start_frame, ${startFrame}),
       end_frame   = COALESCE(tasks.end_frame,   ${endFrame})
+    WHERE tasks.status IN ('pending','queued','running')
+    RETURNING job_id
   `
+  if (!changed.length) return NextResponse.json({ ignored: true })
 
   // Deduct credits for this task if status is success/complete
   if (status === 'success' || status === 'complete') {

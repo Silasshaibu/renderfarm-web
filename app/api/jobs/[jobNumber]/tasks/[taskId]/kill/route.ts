@@ -1,3 +1,4 @@
+import { scheduled } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -24,6 +25,9 @@ export async function POST(req: NextRequest, context: Context) {
   if (!jobRows.length) return NextResponse.json({ message: 'Job not found' }, { status: 404 })
 
   const job         = jobRows[0] as Record<string, unknown>
+  if (!user.isAdmin && String(job.user_id) !== String(user.sub)) {
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
+  }
   const frames      = parseFrameRange(job.frames as string)
   const frameNumber = frames[frameIndex]
 
@@ -33,7 +37,7 @@ export async function POST(req: NextRequest, context: Context) {
 
   // Best-effort VM termination (may already be gone if it self-deleted)
   try {
-    await killTaskVM(String(job.id), frameNumber)
+    if (!scheduled()) await killTaskVM(String(job.id), frameNumber)
   } catch { /* logged inside killTaskVM */ }
 
   await sql`
