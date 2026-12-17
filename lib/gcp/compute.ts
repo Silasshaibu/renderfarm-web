@@ -23,6 +23,7 @@ export interface RenderTaskConfig {
  */
 function blenderBin(software: string): string {
   const known = [
+    'blender-5-2',
     'blender-4-2-lts',
     'blender-4-1',
     'blender-4-0',
@@ -104,12 +105,12 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
   // --python rf_remap.py runs after the file loads and before render, remapping
   // dependency asset paths to where we downloaded them (no-op if none).
   const renderCmdLocal = isMultiFrame
-    ? `${blender} -b "${localScene}" \\
+    ? `${blender} -b "$RF_SCENE" \\
   --python /tmp/rf_remap.py \\
   -o "${localOutput}/####" \\
   -s ${startFrame} -e ${endFrame} \\
   -j 1 -a ${cyclesDevice}`
-    : `${blender} -b "${localScene}" \\
+    : `${blender} -b "$RF_SCENE" \\
   --python /tmp/rf_remap.py \\
   -o "${localOutput}/####" \\
   -f ${startFrame} ${cyclesDevice}`
@@ -146,31 +147,56 @@ echo "Scene downloaded: $(du -sh ${localScene} | cut -f1)"
 
 # ── 2b. Download dependency assets + build a path-remap map ────────────────────
 mkdir -p /tmp/rf_assets
-curl -s -H "Authorization: Bearer ${internalSecret}" \\
-  "${appUrl}/api/gcp/job-assets?jobId=${jobId}" -o /tmp/rf_assets.json || echo '[]' > /tmp/rf_assets.json
+curl --retry 3 -fsS -H "Authorization: Bearer ${internalSecret}" \\
+  "${appUrl}/api/gcp/job-assets?jobId=${jobId}" -o /tmp/rf_assets.json
 
 cat > /tmp/rf_fetch.py <<'PYEOF'
-import json, os, urllib.request
-try:
-    assets = json.load(open("/tmp/rf_assets.json"))
-except Exception:
-    assets = []
-mapping = {}
-for a in assets:
-    url  = a.get("blob_url"); name = a.get("name") or ""
-    if not url or not name:
-        continue
-    dest = os.path.join("/tmp/rf_assets", name)
-    try:
-        urllib.request.urlretrieve(url, dest)
-        mapping[name] = dest
-        print("fetched asset:", name)
-    except Exception as e:
-        print("WARN asset fetch failed:", name, e)
-json.dump(mapping, open("/tmp/rf_remap_map.json", "w"))
-print("assets ready:", len(mapping))
+import hashlib, json, os, shutil, urllib.request
+from pathlib import Path
+
+def target(root, rel):
+    if not isinstance(rel, str) or any(c in rel for c in ('\\\\', ':', '\\n', '\\r')) or any(p in ('', '.', '..') for p in rel.split('/')):
+        raise ValueError('Invalid dependency path')
+    dest = (root / rel).resolve()
+    dest.relative_to(root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+def stage(payload, scene, root):
+    root = Path(root).resolve()
+    structured = isinstance(payload, dict) and payload.get("layout") == "blender-tree-v1"
+    assets = payload["assets"] if structured else payload
+    mapping = {}
+    if structured:
+        dest = target(root, payload["scene_path"])
+        if dest.suffix.lower() != '.blend':
+            raise ValueError('Invalid main scene')
+        shutil.move(str(scene), str(dest))
+        scene = dest
+    for item in assets:
+        dest = target(root, item["rel_path"] if structured else item["name"])
+        if structured and dest.exists():
+            raise ValueError('Duplicate dependency path')
+        urllib.request.urlretrieve(item["blob_url"], str(dest))
+        if structured:
+            digest = hashlib.sha256()
+            with dest.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != item["sha256"]:
+                raise ValueError("Asset hash mismatch: " + item["rel_path"])
+        else:
+            mapping[item["name"]] = str(dest)
+    return str(scene), mapping
+with open("/tmp/rf_assets.json") as f:
+    scene, mapping = stage(json.load(f), "${localScene}", "/tmp/rf_assets")
+with open("/tmp/rf_remap_map.json", "w") as f:
+    json.dump(mapping, f)
+with open("/tmp/rf_scene_path", "w") as f:
+    f.write(scene)
 PYEOF
-python3 /tmp/rf_fetch.py || echo "asset fetch step failed (continuing)"
+python3 /tmp/rf_fetch.py
+RF_SCENE=$(cat /tmp/rf_scene_path)
 
 # remap.py runs inside Blender (--python) before the render to fix asset paths
 cat > /tmp/rf_remap.py <<'PYEOF'
