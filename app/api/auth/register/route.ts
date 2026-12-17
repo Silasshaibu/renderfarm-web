@@ -20,6 +20,9 @@ function getCallerAdmin(req: NextRequest): boolean {
 }
 
 export async function POST(req: NextRequest) {
+  if (process.env.RENDERFARM_PRIVATE === 'true' && !getCallerAdmin(req)) {
+    return NextResponse.json({ message: 'Registration is restricted to administrators.' }, { status: 403 })
+  }
   try {
     const body = await req.json() as {
       firstName?:   string

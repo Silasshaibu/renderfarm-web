@@ -16,6 +16,7 @@ export function parseFrameRange(spec: string): number[] {
       const start = parseInt(rangeMatch[1])
       const end   = parseInt(rangeMatch[2])
       const step  = parseInt(rangeMatch[3] ?? '1')
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !Number.isSafeInteger(step) || step < 1 || end < start || (end-start)/step >= 1000000) throw Error('Invalid or oversized frame range')
       for (let f = start; f <= end; f += step) frames.add(f)
     } else {
       const single = parseInt(part)
@@ -50,11 +51,15 @@ export function chunkFrames(
   scoutFrames: number[] = [],
 ): TaskChunk[] {
   const scoutSet = new Set(scoutFrames)
-  const size     = Math.max(1, chunkSize)
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw Error('Invalid chunk size')
+  const size = chunkSize
   const chunks: TaskChunk[] = []
 
-  for (let i = 0; i < allFrames.length; i += size) {
-    const frames = allFrames.slice(i, i + size)
+  for (let i = 0; i < allFrames.length;) {
+    let end = i + 1
+    while (end < allFrames.length && end - i < size && allFrames[end] === allFrames[end - 1] + 1) end++
+    const frames = allFrames.slice(i, end)
+    i = end
     chunks.push({
       index:      chunks.length,
       frames,
@@ -78,6 +83,7 @@ export function resolveScoutFrames(expr: string, allFrames: number[]): number[] 
   const fmlMatch = e.match(/^fml:(\d+)$/)
   if (fmlMatch) {
     const n = Math.max(1, parseInt(fmlMatch[1]))
+    if (n >= allFrames.length) return [...allFrames]
     if (n === 1) return [allFrames[0]]
     if (n === 2) return [allFrames[0], allFrames[allFrames.length - 1]]
     const indices = [0]
@@ -102,4 +108,15 @@ export function resolveScoutFrames(expr: string, allFrames: number[]): number[] 
   // Explicit list — parse and filter to frames that exist in allFrames
   const set = new Set(allFrames)
   return parseFrameRange(expr).filter(f => set.has(f))
+}
+
+export function planCloudTasks(spec: string, size: number, enabled: boolean, expr: string) {
+  const valid = (value: string) => value.trim().split(/[\s,]+/).every(p => /^\d+(-\d+(x\d+)?)?$/.test(p))
+  if (!valid(spec)) throw Error('Invalid frame expression')
+  const frames = parseFrameRange(spec)
+  if (!frames.length || !frames.every(Number.isSafeInteger)) throw Error('Invalid frames')
+  if (enabled && !valid(expr) && !/^(auto|fml):[1-9]\d*$/i.test(expr.trim())) throw Error('Choose valid scouts or turn scouting off')
+  const scouts = enabled ? resolveScoutFrames(expr, frames) : []
+  if (enabled && !scouts.length) throw Error('No scouts match the submitted frames')
+  return chunkFrames(frames, size, scouts)
 }

@@ -77,7 +77,7 @@ function buildStartupScript(
   const outputPath   = `/mnt/render/output/${jobId}`
   const blender      = blenderBin(software)
   const isMultiFrame = endFrame > startFrame
-  const cyclesDevice = useGpu ? '--cycles-device CUDA' : ''
+  const cyclesDevice = useGpu ? '-- --cycles-device CUDA' : ''
   const gpuInit      = useGpu ? `
 # ── GPU: initialise CUDA / verify driver ──────────────────────────────────────
 nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1; }
@@ -86,19 +86,12 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
   // For a single frame use -f; for a range use -s/-e/-a (animation mode)
   const renderCmd = isMultiFrame
     ? `${blender} -b /mnt/render/${gcsScenePath} \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${outputPath}/####" \\
   -s ${startFrame} -e ${endFrame} \\
-  -F PNG -a`
+  -j 1 -a ${cyclesDevice}`
     : `${blender} -b /mnt/render/${gcsScenePath} \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${outputPath}/####" \\
-  -f ${startFrame} \\
-  -F PNG`
+  -f ${startFrame} ${cyclesDevice}`
 
   // Local paths — all work done on fast local NVMe disk
   const localScene  = `/tmp/scene_${jobId}_${chunkIndex}.blend`
@@ -110,20 +103,13 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
   const renderCmdLocal = isMultiFrame
     ? `${blender} -b "${localScene}" \\
   --python /tmp/rf_remap.py \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${localOutput}/####" \\
   -s ${startFrame} -e ${endFrame} \\
-  -F PNG -a`
+  -j 1 -a ${cyclesDevice}`
     : `${blender} -b "${localScene}" \\
   --python /tmp/rf_remap.py \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${localOutput}/####" \\
-  -f ${startFrame} \\
-  -F PNG`
+  -f ${startFrame} ${cyclesDevice}`
 
   return `#!/bin/bash
 set -e

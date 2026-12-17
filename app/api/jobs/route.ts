@@ -4,7 +4,7 @@ import { sql, initDB } from '@/lib/db'
 import { sendEmail, jobCompleteEmail } from '@/lib/email'
 import { spawnChunkVMs } from '@/lib/gcp/compute'
 import { INTERNAL_SECRET } from '@/lib/gcp/clients'
-import { parseFrameRange, chunkFrames, resolveScoutFrames } from '@/lib/utils/frames'
+import { planCloudTasks } from '@/lib/utils/frames'
 import { ensureCreditSchema, getBalance } from '@/lib/credits'
 import { requiresCardToContinue } from '@/lib/billing'
 import { checkIPBlocklist, getClientIP } from '@/lib/middleware/ipBlocklist'
@@ -124,7 +124,8 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  const balance         = await getBalance(user.sub).catch(() => 999)
+  const balance         = await getBalance(user.sub).catch(() => NaN)
+  if (!Number.isFinite(balance)) return NextResponse.json({ message: "Balance unavailable. Please retry." }, { status: 503 })
   const creditLimit     = Number(userRow[0]?.credit_limit ?? 0)
   const overdraftLimit  = Number(userRow[0]?.overdraft_limit ?? -5)  // -$5 limit
   const inDebtHold      = Boolean(userRow[0]?.debt_hold_since)  // exceeded overdraft limit
@@ -133,12 +134,12 @@ export async function POST(req: NextRequest) {
   const creditHold = inDebtHold || balance <= -creditLimit
 
   // Free-trial gate: cardless user who has consumed the free-usage cap must add a card
-  const cardGate = await requiresCardToContinue(Number(user.sub)).catch(() => ({
-    required: false, hasCard: true, usageConsumed: 0, freeLimit: 10,
-  }))
+  const cardGate = await requiresCardToContinue(Number(user.sub)).catch(() => null)
+  if (!cardGate) return NextResponse.json({ message: 'Billing unavailable. Please retry.' }, { status: 503 })
   const cardRequired = cardGate.required
 
   const data = await req.json() as {
+    outputPath?: string; chunkSize?: number; scoutFrames?: string | null
     title?:              string
     frames?:             string
     software?:           string
@@ -159,6 +160,26 @@ export async function POST(req: NextRequest) {
     chunk_size?:         number           // top-level field sent by Blender addon
     scout_frames?:       string           // top-level field sent by Blender addon
     use_scout_frames?:   boolean          // top-level field sent by Blender addon
+  }
+
+  data.output_folder ??= data.outputPath
+  data.chunk_size ??= data.chunkSize
+  data.scout_frames ??= data.scoutFrames ?? undefined
+  let chunks: ReturnType<typeof planCloudTasks> = []
+  if (data.gcs_scene_path) {
+    try {
+      const expr = String(data.scout_frames ?? data.manifest?.scout_frames ?? '')
+      const enabled = data.use_scout_frames ?? data.manifest?.use_scout_frames ?? Boolean(expr.trim())
+      if (typeof enabled !== 'boolean') throw Error('Expected boolean scout selection')
+      chunks = planCloudTasks(data.frames ?? '1-1', Number(data.chunk_size ?? data.manifest?.chunk_size ?? 1), enabled, expr)
+      const cap = Number(process.env.GCP_MAX_INITIAL_VMS ?? 8)
+      const requested = enabled ? chunks.filter(c => c.isScout).length : chunks.length
+      if (!Number.isSafeInteger(cap) || cap < 1 || requested > cap) {
+        throw Error('Initial launch of ' + requested + ' VMs exceeds the configured limit (' + cap + '). Use scouts or larger chunks.')
+      }
+    } catch (e) {
+      return NextResponse.json({ message: e instanceof Error ? e.message : 'Invalid job plan' }, { status: 400 })
+    }
   }
 
   // ── Project validation — every job must belong to an active project ─────────
@@ -410,20 +431,11 @@ export async function POST(req: NextRequest) {
   // ── Auto-dispatch GCP VMs using chunk + scout architecture ─────────────────
   if (gcsScenePath) {
     try {
-      const allFrames   = parseFrameRange(data.frames ?? '1-1')
       const appUrl      = process.env.NEXT_PUBLIC_APP_URL ?? 'https://renderfarm-web.vercel.app'
       const machineType = data.machine_type || 'n1-standard-4'
       const preemptible = data.preemptible  ?? true
       const software    = data.software     || 'blender-4-1'
-      // chunk_size and scout_frames may be top-level (Blender addon) or inside manifest (SubmissionKit)
-      const chunkSize   = Number(data.chunk_size ?? (data.manifest as Record<string, unknown> | undefined)?.chunk_size ?? 1)
-      const useScouts   = data.use_scout_frames ?? true
-      const rawScout    = data.scout_frames ?? String((data.manifest as Record<string, unknown> | undefined)?.scout_frames ?? '')
-      const scoutExpr   = useScouts ? rawScout : ''
-
-      const scoutFrames = resolveScoutFrames(scoutExpr, allFrames)
-      const chunks      = chunkFrames(allFrames, chunkSize, scoutFrames)
-      const hasScouts   = scoutFrames.length > 0
+      const hasScouts = chunks.some(c => c.isScout)
 
       // Pre-create ALL task rows: scouts = pending, non-scouts = held (if scouts defined)
       const jobIdInt = Number(job.id)
@@ -455,16 +467,19 @@ export async function POST(req: NextRequest) {
       } catch (vmErr) {
         const msg = vmErr instanceof Error ? vmErr.message : String(vmErr)
         console.error('[jobs POST] GCP VM spawn failed:', msg)
-        // Write the error into status_description so dashboard shows it
+        // A sibling VM may already be live. Never automatically repeat the batch.
         await sql`
           UPDATE jobs
-          SET status_description = ${'VM spawn failed: ' + msg},
+          SET status = 'failed', status_description = ${'VM spawn failed: ' + msg},
               updated_at         = NOW()
           WHERE id = ${job.id}
         `
+        return NextResponse.json({ id: job.id, jobNumber: job.jobNumber, message: 'Launch incomplete. Check workers before retrying.' }, { status: 502 })
       }
     } catch (err) {
       console.error('[jobs POST] GCP dispatch failed:', err)
+      await sql`UPDATE jobs SET status = 'failed', status_description = 'Dispatch failed. Check workers before retrying.' WHERE id = ${job.id}`
+      return NextResponse.json({ id: job.id, jobNumber: job.jobNumber, message: 'Dispatch failed. Check workers before retrying.' }, { status: 502 })
     }
   }
 
