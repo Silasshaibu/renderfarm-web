@@ -6,6 +6,6 @@ export async function GET(req: NextRequest) {
   const user = await verifyToken(req)
   if (!user) return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
 
-  const warnings = await getStorageWarnings(user.sub)
+  const warnings = await getStorageWarnings(Number(user.sub))
   return NextResponse.json({ warnings })
 }

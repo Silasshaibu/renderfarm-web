@@ -8,6 +8,7 @@ export function getStripe(): Stripe {
   if (!_stripe) {
     const key = process.env.STRIPE_SECRET_KEY
     if (!key) throw new Error('STRIPE_SECRET_KEY is not set')
+    // @ts-expect-error Stripe 17 types pin Acacia. Keep the existing Basil API contract until the SDK upgrade.
     _stripe = new Stripe(key, { apiVersion: '2025-05-28.basil' })
   }
   return _stripe

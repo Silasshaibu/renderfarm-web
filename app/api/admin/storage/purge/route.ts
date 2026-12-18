@@ -30,8 +30,11 @@ export async function POST(req: NextRequest) {
     ON CONFLICT (key) DO UPDATE SET value = ${JSON.stringify(now)}::jsonb
   `
 
-  // Best-effort: remove all rows from assets table
-  await sql`TRUNCATE TABLE assets`.catch(() => null)
+  // Keep version history and any legacy hash still pinned by a job.
+  await sql`DELETE FROM assets a WHERE NOT EXISTS (
+    SELECT 1 FROM jobs j WHERE j.manifest->'assets' @>
+      jsonb_build_array(jsonb_build_object('sha256', a.sha256))
+  )`
 
   return NextResponse.json({
     ok: true,

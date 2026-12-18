@@ -7,13 +7,13 @@ export async function DELETE(
   { params }: { params: Promise<{ id: string }> }
 ) {
   const user = await verifyToken(req)
-  if (!user?.is_admin) {
+  if (!user?.isAdmin) {
     return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
   }
 
   await initDB()
 
-  const id = parseInt(params.id, 10)
+  const id = parseInt((await params).id, 10)
   if (isNaN(id)) {
     return NextResponse.json({ error: 'Invalid ID' }, { status: 400 })
   }

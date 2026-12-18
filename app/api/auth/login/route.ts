@@ -50,7 +50,7 @@ export async function POST(req: NextRequest) {
 
     const user = rows[0] as {
       id: number; email: string; password_hash: string
-      is_admin: boolean; status?: string; suspension_reason?: string
+      is_admin: boolean; is_super_admin?: boolean; status?: string; suspension_reason?: string
     }
 
     if (!await bcrypt.compare(password, user.password_hash)) {

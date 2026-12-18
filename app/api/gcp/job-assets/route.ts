@@ -24,13 +24,13 @@ export async function GET(req: NextRequest) {
     try { manifest = JSON.parse(manifest) } catch { manifest = {} }
   }
   const assets = ((manifest as Record<string, unknown>)?.assets ?? []) as Array<{
-    path?: string; sha256?: string; type?: string
+    path?: string; sha256?: string; type?: string; blob_url?: string
   }>
 
   const out: Array<{ rel_path: string; name: string; blob_url: string; type: string }> = []
   for (const a of assets) {
     if (!a.sha256 || a.type === 'blend') continue
-    const urlRows = await sql`SELECT blob_url FROM assets WHERE sha256 = ${a.sha256} LIMIT 1` as Record<string, unknown>[]
+    const urlRows = a.blob_url && /^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(a.blob_url) ? [{blob_url:a.blob_url}] : await sql`SELECT blob_url FROM assets WHERE sha256 = ${a.sha256} LIMIT 1` as Record<string, unknown>[]
     const blobUrl = urlRows[0]?.blob_url as string | undefined
     if (!blobUrl) continue
     const rel = a.path ?? ''

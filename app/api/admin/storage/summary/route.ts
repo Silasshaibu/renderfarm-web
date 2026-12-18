@@ -14,7 +14,7 @@ export async function GET(req: NextRequest) {
 
   const rows = await sql`
     SELECT COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS total_bytes
-    FROM assets
+    FROM (SELECT size_bytes FROM assets UNION ALL SELECT size_bytes FROM asset_versions) objects
   `
   const r          = rows[0] as Record<string, unknown>
   const totalBytes = Number(r.total_bytes ?? 0)

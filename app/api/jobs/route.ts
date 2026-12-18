@@ -69,7 +69,7 @@ export async function GET(req: NextRequest) {
       LEFT JOIN tasks t  ON t.job_id  = j.id
         AND t.started_at IS NOT NULL AND t.completed_at IS NOT NULL
       WHERE j.job_number = ${jobNumber}
-        AND (COALESCE(j.provider,'') NOT IN ('aws','s3') OR j.manifest->>'local_owner'=${user.sub})
+        AND (COALESCE(j.manifest->>'local_owner', j.manifest->>'storage_owner', CASE WHEN j.provider IN ('aws','s3') THEN NULL ELSE ${user.sub}::text END)=${user.sub})
       GROUP BY j.id
       LIMIT 1
     `
@@ -85,7 +85,7 @@ export async function GET(req: NextRequest) {
     LEFT JOIN tasks tc ON tc.job_id = j.id
     LEFT JOIN tasks t  ON t.job_id  = j.id
       AND t.started_at IS NOT NULL AND t.completed_at IS NOT NULL
-    WHERE COALESCE(j.provider,'') NOT IN ('aws','s3') OR j.manifest->>'local_owner'=${user.sub}
+    WHERE COALESCE(j.manifest->>'local_owner', j.manifest->>'storage_owner', CASE WHEN j.provider IN ('aws','s3') THEN NULL ELSE ${user.sub}::text END)=${user.sub}
     GROUP BY j.id
     ORDER BY j.created_at DESC
   `
@@ -214,6 +214,8 @@ export async function POST(req: NextRequest) {
   // local render worker can also see it — previously these top-level fields were only
   // read transiently for the GCP dispatch branch below and never survived to storage.
   const manifestObj: Record<string, unknown> = data.manifest ? { ...data.manifest } : {}
+  delete manifestObj.upload_open
+  if (baseStatus === 'uploading') manifestObj.upload_open = true
   delete manifestObj.local_owner
   delete manifestObj.storage_owner
   if (data.provider === 'gcp' || data.gcs_scene_path) manifestObj.storage_owner = String(user.sub)
@@ -511,6 +513,8 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ message: 'Expected manifest object' }, { status: 400 })
   }
   if (body.manifest) {
+    delete body.manifest.upload_open
+    if ('assets' in body.manifest) body.manifest.upload_open = false
     delete body.manifest.local_owner
     delete body.manifest.storage_owner
   }
@@ -529,7 +533,9 @@ export async function PATCH(req: NextRequest) {
         priority           = COALESCE(${body.priority           ?? null}, priority),
         updated_at         = NOW()
     WHERE id = ${id}
-      AND (manifest->>'local_owner' IS NULL OR manifest->>'local_owner' = ${user.sub})
+      AND COALESCE(manifest->>'local_owner', manifest->>'storage_owner', ${user.sub}::text)=${user.sub}
+      AND (manifest->>'layout' IS DISTINCT FROM 'blender-tree-v1'
+        OR COALESCE(manifest->>'upload_open', (status = 'uploading')::text) = 'true' OR NOT COALESCE(${manifestPatch}::jsonb ?| ARRAY['assets','layout','scene_path'], false))
     RETURNING *
   `
 

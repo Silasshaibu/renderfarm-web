@@ -1,3 +1,4 @@
+import { present } from '@/lib/asset-history'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -20,7 +21,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   const origRows = await sql`
     SELECT j.*, u.id AS owner_id
     FROM jobs j
-    JOIN users u ON u.id = j.user_id
+    JOIN users u ON u.id::text = COALESCE(j.manifest->>'local_owner', j.manifest->>'storage_owner', j.user_id::text)
     WHERE j.job_number = ${jobNumber}
     LIMIT 1
   ` as Record<string, unknown>[]
@@ -29,7 +30,7 @@ export async function POST(req: NextRequest, { params }: Params) {
   const orig = origRows[0]
 
   // Ownership check
-  if (String(orig.user_id) !== String(user.sub) && !user.isAdmin) {
+  if (String(orig.owner_id) !== String(user.sub) && !user.isAdmin) {
     return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
   }
 
@@ -70,6 +71,18 @@ export async function POST(req: NextRequest, { params }: Params) {
       return NextResponse.json({ message: 'Original job has no scene file on storage. Re-submit from Blender.' }, { status: 422 })
     }
     filesReused = 1
+  } else if (provider === 'renderfarm' && origManifest.layout === 'blender-tree-v1'
+      && Array.isArray(origManifest.assets) && origManifest.assets.length) {
+    const assets = origManifest.assets
+    if (origManifest.upload_open) return NextResponse.json({message:'Upload incomplete'}, {status:409})
+    for (let offset = 0; offset < assets.length; offset += 12) {
+      const ready = await Promise.all(assets.slice(offset, offset + 12).map(a =>
+        a?.blob_url && present(a.blob_url, Number(a.size_bytes))))
+      if (!ready.every(Boolean)) {
+        return NextResponse.json({message:'Original version unavailable. Resubmit from Blender.'}, {status:422})
+      }
+    }
+    filesReused = assets.length
   } else {
     // Check job_files table
     const fileRows = await sql`

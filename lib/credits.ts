@@ -192,7 +192,7 @@ export async function getBalance(userId: number | string): Promise<number> {
 export async function addCredit(opts: {
   userId:      number
   amount:      number
-  type:        'welcome_bonus' | 'purchased' | 'admin_grant' | 'refund' | 'usage'
+  type:        'welcome_bonus' | 'purchased' | 'admin_grant' | 'refund' | 'usage' | 'referral'
   description: string
   jobId?:      number | null
   createdBy?:  number | null

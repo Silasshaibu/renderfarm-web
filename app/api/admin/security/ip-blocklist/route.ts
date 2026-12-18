@@ -4,7 +4,7 @@ import { sql, initDB } from '@/lib/db'
 
 export async function GET(req: NextRequest) {
   const user = await verifyToken(req)
-  if (!user?.is_admin) {
+  if (!user?.isAdmin) {
     return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
   }
 
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   const user = await verifyToken(req)
-  if (!user?.is_admin) {
+  if (!user?.isAdmin) {
     return NextResponse.json({ message: 'Unauthorized' }, { status: 401 })
   }
 

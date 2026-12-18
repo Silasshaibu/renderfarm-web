@@ -1,3 +1,4 @@
+import { validHash, verifiedUrls } from '@/lib/asset-history'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
@@ -20,25 +21,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ message: 'assets must be an array' }, { status: 400 })
   }
 
-  if (assets.length === 0) {
-    return NextResponse.json({ missing: [] })
-  }
-
-  // Extract all sha256 values from the request
-  const requested = assets.map(a => a.sha256).filter(Boolean)
-
-  if (requested.length === 0) {
-    return NextResponse.json({ missing: [] })
-  }
-
-  // Query which sha256s already exist in the assets table
-  const rows = await sql`
-    SELECT sha256 FROM assets
-    WHERE sha256 = ANY(${requested})
-  `
-
-  const existing = new Set(rows.map(r => (r as Record<string, unknown>).sha256 as string))
-  const missing  = requested.filter(h => !existing.has(h))
-
-  return NextResponse.json({ missing })
+  const requested = Array.from(new Set(assets.map(a => a?.sha256).filter(validHash)))
+  const urls = await verifiedUrls(user.sub, requested)
+  return NextResponse.json({ owner: user.sub, urls, missing: requested.filter(h => !urls[h]) })
 }

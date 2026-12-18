@@ -22,7 +22,7 @@ async function apiFetch(path: string, method = 'GET', body?: object) {
 
 // Derive a clean display name from an email's local part.
 // e.g. "silasshaibu2@gmail.com" -> "Silasshaibu", "jane.doe@x.com" -> "Jane Doe"
-export function deriveDisplayName(email: string): string {
+function deriveDisplayName(email: string): string {
   if (!email) return '—'
   const local = email.split('@')[0] ?? ''
   const cleaned = local.replace(/[0-9]+$/g, '')          // strip trailing digits

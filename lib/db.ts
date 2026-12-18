@@ -6,11 +6,16 @@ if (!process.env.DATABASE_URL) {
 
 export const sql = neon(process.env.DATABASE_URL)
 
-let initialised = false
+let initialization: Promise<void> | undefined
 
-export async function initDB() {
-  if (initialised) return
-  initialised = true
+export function initDB() {
+  return initialization ??= initializeSchema().catch(error => {
+    initialization = undefined
+    throw error
+  })
+}
+
+async function initializeSchema() {
 
   await sql`
     CREATE TABLE IF NOT EXISTS users (
@@ -53,6 +58,22 @@ export async function initDB() {
   `
 
   await sql`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS manifest JSONB DEFAULT '{}'`
+  await sql`CREATE TABLE IF NOT EXISTS asset_versions (
+    version_id BIGSERIAL PRIMARY KEY, owner_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL, blob_url TEXT NOT NULL, filename TEXT,
+    size_bytes BIGINT NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(owner_id, blob_url)
+  )`
+  await sql`CREATE INDEX IF NOT EXISTS asset_versions_lookup
+    ON asset_versions(owner_id, sha256, version_id DESC)`
+  // Snapshot only historical ownership evidence, never claim a legacy asset by hash alone.
+  await sql`CREATE TABLE IF NOT EXISTS legacy_asset_owners AS
+    SELECT DISTINCT COALESCE(j.manifest->>'local_owner', j.manifest->>'storage_owner') AS owner_id,
+      a.sha256, a.blob_url, a.size_bytes
+    FROM jobs j CROSS JOIN LATERAL jsonb_array_elements(
+      CASE WHEN jsonb_typeof(j.manifest->'assets') = 'array' THEN j.manifest->'assets' ELSE '[]'::jsonb END
+    ) entry JOIN assets a ON a.sha256 = entry->>'sha256' AND a.blob_url = entry->>'blob_url'
+    WHERE COALESCE(j.manifest->>'local_owner', j.manifest->>'storage_owner') IS NOT NULL`
   await sql`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS assets_total INT DEFAULT 0`
   await sql`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS assets_uploaded INT DEFAULT 0`
   await sql`ALTER TABLE jobs ADD COLUMN IF NOT EXISTS output_path TEXT DEFAULT ''`

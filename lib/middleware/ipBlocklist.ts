@@ -1,10 +1,10 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { sql, initDB } from '@/lib/db'
 
-export async function getClientIP(req: NextRequest): string {
+export function getClientIP(req: NextRequest): string {
   const forwarded = req.headers.get('x-forwarded-for')
   if (forwarded) return forwarded.split(',')[0].trim()
-  return req.ip ?? '0.0.0.0'
+  return req.headers.get('x-real-ip') ?? '0.0.0.0'
 }
 
 /**
