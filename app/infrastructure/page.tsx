@@ -9,6 +9,9 @@ type Job = {
   jobNumber: string
   title: string
   provider: string
+  mode: string | null
+  storage: string | null
+  budget: number | null
   status: string
   assets: number
   outputs: number
@@ -85,7 +88,8 @@ function launchBlock(job: Job, data: Snapshot) {
   if (!ec2.enabled || !ec2.ready || !storage.s3) return 'Configure S3 and enable EC2 on the server first.'
   if (instances.some(i => i.jobNumber === job.jobNumber && i.status !== 'terminated')) return 'Existing EC2 reservation'
   if (ec2.active >= ec2.maxWorkers) return 'Worker limit reached'
-  if (job.spent + ec2.estimateCents > ec2.jobLimit) return 'Would exceed job limit'
+  if (!job.budget) return 'Resubmit with a compute budget'
+  if (job.spent + ec2.estimateCents > Math.min(job.budget, ec2.jobLimit)) return 'Would exceed job limit'
   if (ec2.daySpent + ec2.estimateCents > ec2.dayLimit) return 'Would exceed daily limit'
   if (ec2.monthSpent + ec2.estimateCents > ec2.monthLimit) return 'Would exceed monthly limit'
   return ''
@@ -193,7 +197,7 @@ export default function Infrastructure() {
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-white">Infrastructure</h1>
-        <p className="mt-1 text-gray-400">Cloud rendering, storage and spending limits</p>
+        <p className="mt-1 text-gray-400">Local and cloud workers, storage and spending limits</p>
       </div>
       <button className={button} disabled={loading || busy} onClick={refresh}>{loading ? 'Refreshing…' : 'Refresh'}</button>
     </div>
@@ -268,6 +272,7 @@ export default function Infrastructure() {
       </section>
       <section className={card}>
         <h2 className="text-base font-semibold text-white">Jobs and storage</h2>
+        <p className="text-xs text-gray-400">For LAN jobs, choose the same private share in Companion on every PC. Hybrid jobs use S3 and can start on local workers before an administrator adds EC2 capacity.</p>
         {!snapshot.jobs.length && <p className="text-gray-400">Your recent Blender submissions will appear here.</p>}
         {snapshot.jobs.map(job => {
           const reason = launchBlock(job, snapshot)
@@ -277,7 +282,8 @@ export default function Infrastructure() {
                 <Link href={'/jobs/' + encodeURIComponent(job.jobNumber)} className="font-mono text-blue-300 hover:underline">{job.jobNumber}</Link>
                 <span className="break-words text-white">{job.title}</span>
               </p>
-              <p className="text-xs text-gray-400">{({renderfarm:'Fleet + Blob',s3:'Fleet + S3',aws:'EC2 + S3',gcp:'GCP + GCS'} as Record<string,string>)[job.provider]} · {job.status} · {job.assets} assets · {job.outputs} outputs{job.provider === 'aws' && ' · ' + usd(job.spent) + ' reserved'}</p>
+              <p className="text-xs text-gray-400">{job.storage === 'lan' ? 'Local Farm · LAN' : job.mode === 'hybrid' ? 'Hybrid · Local + EC2 · S3' : ({renderfarm:'Local + Blob',s3:'Local + S3',aws:'EC2 + S3',gcp:'GCP + GCS'} as Record<string,string>)[job.provider]} · {job.status} · {job.assets} assets · {job.outputs} outputs{job.provider === 'aws' && ' · ' + usd(job.spent) + ' reserved'}{job.budget ? ' · ' + usd(job.budget) + ' compute budget' : ''}</p>
+              {job.storage === 'lan' && <p className="text-xs text-blue-200">Shared folder / renders / {job.jobNumber}</p>}
             </div>
             {job.provider === 'aws' && ['pending','running'].includes(job.status) && (reason ?
               <p className="text-xs text-amber-200">{reason}</p> :
@@ -286,7 +292,7 @@ export default function Infrastructure() {
                 description:[ec2.type,ec2.market,storage.region].join(' · ') + '. Reserve ' + usd(ec2.estimateCents) + ' for up to ' + ec2.minutes + ' minutes. AWS charges may exceed this estimate. Storage and network charges apply separately.',
                 label:'Launch paid worker',command:{action:'launch',jobId:job.id}
               })}>Launch EC2 · {usd(ec2.estimateCents)}</button>)}
-            {['success','downloaded'].includes(job.status) && job.outputs > 0 &&
+            {job.storage !== 'lan' && ['success','downloaded'].includes(job.status) && job.outputs > 0 &&
               <OutputActions job={job} data={snapshot} refresh={refresh} />}
           </div>
         })}

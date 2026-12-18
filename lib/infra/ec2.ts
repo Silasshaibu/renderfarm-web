@@ -15,10 +15,10 @@ async function install(){
     token_hash text UNIQUE NOT NULL, created_at timestamptz DEFAULT now(), expires timestamptz NOT NULL)`
   await sql`CREATE TABLE IF NOT EXISTS rf_ec2_guard(id integer PRIMARY KEY, checked timestamptz)`
   await sql`INSERT INTO rf_ec2_guard(id) VALUES(1) ON CONFLICT DO NOTHING`
-  const [found]=await sql`SELECT to_regprocedure('rf_book_ec2_v1(jsonb)') IS NOT NULL AS ready`
+  const [found]=await sql`SELECT to_regprocedure('rf_book_ec2_v2(jsonb)') IS NOT NULL AS ready`
   if(found.ready) return
   // One global lock for this AWS account. Never release a reservation on a network timeout.
-  await sql`CREATE OR REPLACE FUNCTION rf_book_ec2_v1(r jsonb) RETURNS text LANGUAGE plpgsql AS $body$
+  await sql`CREATE OR REPLACE FUNCTION rf_book_ec2_v2(r jsonb) RETURNS text LANGUAGE plpgsql AS $body$
     DECLARE watch timestamptz; j jobs%ROWTYPE; cost integer := (r->>'estimateCents')::int;
     BEGIN
       SELECT checked INTO watch FROM rf_ec2_guard WHERE id=1 FOR UPDATE;
@@ -32,7 +32,7 @@ async function install(){
         THEN RETURN 'Job already has an active reservation'; END IF;
       IF (SELECT count(*) FROM rf_ec2_runs WHERE status<>'terminated') >= (r->>'maxWorkers')::int
         THEN RETURN 'Worker capacity reached'; END IF;
-      IF cost<=0 OR cost + (SELECT coalesce(sum(cents),0) FROM rf_ec2_runs WHERE job_id=j.id) > (r->>'jobLimit')::int
+      IF cost<=0 OR cost + (SELECT coalesce(sum(cents),0) FROM rf_ec2_runs WHERE job_id=j.id) > LEAST((r->>'jobLimit')::int, coalesce((j.manifest->>'budget_cents')::int,0))
         THEN RETURN 'Job budget exhausted'; END IF;
       IF cost + (SELECT coalesce(sum(cents),0) FROM rf_ec2_runs WHERE created_at >= date_trunc('day',now(),'UTC')) > (r->>'dayLimit')::int
         THEN RETURN 'Daily budget exhausted'; END IF;
@@ -81,7 +81,7 @@ export async function launch(owner:string,jobId:number) {
   requireThat(m?.layout==='blender-tree-v1' && m.storage==='s3' && Array.isArray(m.assets) && m.assets.length,'Missing S3 project')
   for(const a of m.assets) requireThat(a.blob_url===ref(assetKey(owner,a.sha256)),'Invalid private asset')
   const request=JSON.stringify({...ec2,id,hash:hash(token),jobId,owner,region})
-  const [booking]=await sql`SELECT rf_book_ec2_v1(${request}::jsonb) AS result`
+  const [booking]=await sql`SELECT rf_book_ec2_v2(${request}::jsonb) AS result`
   requireThat(booking.result==='ok',String(booking.result),409)
   try{
     const response=await new EC2Client({region}).send(new RunInstancesCommand(input))

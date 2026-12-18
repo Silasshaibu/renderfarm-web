@@ -1,10 +1,13 @@
+import { validBudget, validLanTree } from '@/lib/infra/routing'
+import { checkGooglePlan } from '@/lib/gcp/budget'
+import { scheduled } from '@/lib/gcp/queue'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql, initDB } from '@/lib/db'
 import { sendEmail, jobCompleteEmail } from '@/lib/email'
 import { spawnChunkVMs } from '@/lib/gcp/compute'
 import { INTERNAL_SECRET } from '@/lib/gcp/clients'
-import { parseFrameRange, chunkFrames, resolveScoutFrames } from '@/lib/utils/frames'
+import { planCloudTasks } from '@/lib/utils/frames'
 import { ensureCreditSchema, getBalance } from '@/lib/credits'
 import { requiresCardToContinue } from '@/lib/billing'
 import { checkIPBlocklist, getClientIP } from '@/lib/middleware/ipBlocklist'
@@ -126,7 +129,8 @@ export async function POST(req: NextRequest) {
     )
   }
 
-  const balance         = await getBalance(user.sub).catch(() => 999)
+  const balance         = await getBalance(user.sub).catch(() => NaN)
+  if (!Number.isFinite(balance)) return NextResponse.json({ message: "Balance unavailable. Please retry." }, { status: 503 })
   const creditLimit     = Number(userRow[0]?.credit_limit ?? 0)
   const overdraftLimit  = Number(userRow[0]?.overdraft_limit ?? -5)  // -$5 limit
   const inDebtHold      = Boolean(userRow[0]?.debt_hold_since)  // exceeded overdraft limit
@@ -135,12 +139,12 @@ export async function POST(req: NextRequest) {
   const creditHold = inDebtHold || balance <= -creditLimit
 
   // Free-trial gate: cardless user who has consumed the free-usage cap must add a card
-  const cardGate = await requiresCardToContinue(Number(user.sub)).catch(() => ({
-    required: false, hasCard: true, usageConsumed: 0, freeLimit: 10,
-  }))
+  const cardGate = await requiresCardToContinue(Number(user.sub)).catch(() => null)
+  if (!cardGate) return NextResponse.json({ message: 'Billing unavailable. Please retry.' }, { status: 503 })
   const cardRequired = cardGate.required
 
   const data = await req.json() as {
+    outputPath?: string; chunkSize?: number; scoutFrames?: string | null
     title?:              string
     frames?:             string
     software?:           string
@@ -163,6 +167,12 @@ export async function POST(req: NextRequest) {
     use_scout_frames?:   boolean          // top-level field sent by Blender addon
   }
 
+  if (data.manifest?.storage === 'lan' && ((data.provider ?? 'renderfarm') !== 'renderfarm'
+      || data.gcs_scene_path || !validLanTree(data.manifest, data.assets_total, data.status !== 'uploading' || !!data.assets_uploaded))) {
+    return NextResponse.json({message:'Invalid LAN asset list or routing'}, {status:400})
+  }
+  if (data.provider === 'aws' && !validBudget(data.manifest?.budget_cents))
+    return NextResponse.json({message:'An AWS spending limit in whole USD cents is required'}, {status:400})
   if (data.provider==='s3' || data.provider==='aws') {
     if(data.gcs_scene_path || data.manifest?.layout!=='blender-tree-v1' || data.manifest?.storage!=='s3')
       return NextResponse.json({message:'Expected a private Blender tree'}, {status:400})
@@ -170,6 +180,27 @@ export async function POST(req: NextRequest) {
     try {
       if(!settings().s3 || !(await principal(req)).allowed) return NextResponse.json({message:'S3 access disabled'}, {status:403})
     } catch(error){ return failure(error) }
+  }
+  data.output_folder ??= data.outputPath
+  data.chunk_size ??= data.chunkSize
+  data.scout_frames ??= data.scoutFrames ?? undefined
+  let chunks: ReturnType<typeof planCloudTasks> = []
+  if (data.gcs_scene_path) {
+    try {
+      const expr = String(data.scout_frames ?? data.manifest?.scout_frames ?? '')
+      const enabled = data.use_scout_frames ?? data.manifest?.use_scout_frames ?? Boolean(expr.trim())
+      if (typeof enabled !== 'boolean') throw Error('Expected boolean scout selection')
+      chunks = planCloudTasks(data.frames ?? '1-1', Number(data.chunk_size ?? data.manifest?.chunk_size ?? 1), enabled, expr)
+      const problem = checkGooglePlan(data.manifest ?? {}, data.machine_type || 'n1-standard-4', chunks.length, String(user.sub), data.gcs_scene_path)
+      if (problem) return NextResponse.json({message:problem}, {status:400})
+      const cap = Number(process.env.GCP_MAX_INITIAL_VMS ?? 8)
+      const requested = enabled ? chunks.filter(c => c.isScout).length : chunks.length
+      if (!scheduled() && (!Number.isSafeInteger(cap) || cap < 1 || requested > cap)) {
+        throw Error('Initial launch of ' + requested + ' VMs exceeds the configured limit (' + cap + '). Use scouts or larger chunks.')
+      }
+    } catch (e) {
+      return NextResponse.json({ message: e instanceof Error ? e.message : 'Invalid job plan' }, { status: 400 })
+    }
   }
 
   // ── Project validation — every job must belong to an active project ─────────
@@ -231,6 +262,10 @@ export async function POST(req: NextRequest) {
   if (data.use_scout_frames !== undefined && manifestObj.use_scout_frames === undefined) {
     manifestObj.use_scout_frames = data.use_scout_frames
   }
+  if (data.gcs_scene_path) {
+    manifestObj.machine_type = data.machine_type || 'n1-standard-4'
+    manifestObj.preemptible = data.preemptible ?? true
+  }
   const manifest           = JSON.stringify(manifestObj)
   const assetsTotal        = data.assets_total    ?? 0
   const assetsUploaded     = data.assets_uploaded  ?? 0
@@ -287,13 +322,14 @@ export async function POST(req: NextRequest) {
 
   const rows = await sql`
     INSERT INTO jobs (
-      job_number, title, frames, software, blender_file, status,
+      user_id, job_number, title, frames, software, blender_file, status,
       manifest, assets_total, assets_uploaded,
       output_path, status_description, provider, gcs_scene_path,
       project_id, notification_email, notification_sound, notification_on,
       render_settings, held_for_debt, held_for_card
     )
     VALUES (
+      ${Number(user.sub)},
       ${jobNumber},
       ${data.title        ?? 'Untitled Job'},
       ${data.frames       ?? '1-1'},
@@ -429,20 +465,11 @@ export async function POST(req: NextRequest) {
   // ── Auto-dispatch GCP VMs using chunk + scout architecture ─────────────────
   if (gcsScenePath) {
     try {
-      const allFrames   = parseFrameRange(data.frames ?? '1-1')
       const appUrl      = process.env.NEXT_PUBLIC_APP_URL ?? 'https://renderfarm-web.vercel.app'
       const machineType = data.machine_type || 'n1-standard-4'
       const preemptible = data.preemptible  ?? true
       const software    = data.software     || 'blender-4-1'
-      // chunk_size and scout_frames may be top-level (Blender addon) or inside manifest (SubmissionKit)
-      const chunkSize   = Number(data.chunk_size ?? (data.manifest as Record<string, unknown> | undefined)?.chunk_size ?? 1)
-      const useScouts   = data.use_scout_frames ?? true
-      const rawScout    = data.scout_frames ?? String((data.manifest as Record<string, unknown> | undefined)?.scout_frames ?? '')
-      const scoutExpr   = useScouts ? rawScout : ''
-
-      const scoutFrames = resolveScoutFrames(scoutExpr, allFrames)
-      const chunks      = chunkFrames(allFrames, chunkSize, scoutFrames)
-      const hasScouts   = scoutFrames.length > 0
+      const hasScouts = chunks.some(c => c.isScout)
 
       // Pre-create ALL task rows: scouts = pending, non-scouts = held (if scouts defined)
       const jobIdInt = Number(job.id)
@@ -458,7 +485,7 @@ export async function POST(req: NextRequest) {
       // Update status to running BEFORE spawning VMs so it's always correct
       await sql`
         UPDATE jobs
-        SET status      = 'running',
+        SET status      = ${scheduled() ? 'pending' : 'running'},
             held_frames = '[]'::jsonb,
             updated_at  = NOW()
         WHERE id = ${job.id}
@@ -474,16 +501,19 @@ export async function POST(req: NextRequest) {
       } catch (vmErr) {
         const msg = vmErr instanceof Error ? vmErr.message : String(vmErr)
         console.error('[jobs POST] GCP VM spawn failed:', msg)
-        // Write the error into status_description so dashboard shows it
+        // A sibling VM may already be live. Never automatically repeat the batch.
         await sql`
           UPDATE jobs
-          SET status_description = ${'VM spawn failed: ' + msg},
+          SET status = 'failed', status_description = ${'VM spawn failed: ' + msg},
               updated_at         = NOW()
           WHERE id = ${job.id}
         `
+        return NextResponse.json({ id: job.id, jobNumber: job.jobNumber, message: 'Launch incomplete. Check workers before retrying.' }, { status: 502 })
       }
     } catch (err) {
       console.error('[jobs POST] GCP dispatch failed:', err)
+      await sql`UPDATE jobs SET status = 'failed', status_description = 'Dispatch failed. Check workers before retrying.' WHERE id = ${job.id}`
+      return NextResponse.json({ id: job.id, jobNumber: job.jobNumber, message: 'Dispatch failed. Check workers before retrying.' }, { status: 502 })
     }
   }
 
@@ -513,6 +543,10 @@ export async function PATCH(req: NextRequest) {
     return NextResponse.json({ message: 'Expected manifest object' }, { status: 400 })
   }
   if (body.manifest) {
+    if (body.manifest.storage === 'lan' && !validLanTree(body.manifest, body.assets_uploaded, true))
+      return NextResponse.json({message:'Invalid LAN asset references'}, {status:400})
+    delete body.manifest.budget_cents
+    delete body.manifest.render_mode
     delete body.manifest.upload_open
     if ('assets' in body.manifest) body.manifest.upload_open = false
     delete body.manifest.local_owner
@@ -534,6 +568,12 @@ export async function PATCH(req: NextRequest) {
         updated_at         = NOW()
     WHERE id = ${id}
       AND COALESCE(manifest->>'local_owner', manifest->>'storage_owner', ${user.sub}::text)=${user.sub}
+      AND (NOT COALESCE(${manifestPatch}::jsonb ? 'storage', false)
+        OR manifest->>'storage' = ${manifestPatch}::jsonb->>'storage')
+      AND (manifest->>'storage' IS DISTINCT FROM 'lan' OR
+        (NOT COALESCE(${manifestPatch}::jsonb ?| ARRAY['layout','assets','scene_path'], false)
+          AND ${body.assets_uploaded ?? null}::integer IS NULL)
+        OR (${manifestPatch}::jsonb->>'storage' = 'lan' AND assets_total = ${body.assets_uploaded ?? null}))
       AND (manifest->>'layout' IS DISTINCT FROM 'blender-tree-v1'
         OR COALESCE(manifest->>'upload_open', (status = 'uploading')::text) = 'true' OR NOT COALESCE(${manifestPatch}::jsonb ?| ARRAY['assets','layout','scene_path'], false))
     RETURNING *

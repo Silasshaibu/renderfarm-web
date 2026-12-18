@@ -8,7 +8,7 @@ function registry() {
 }
 
 async function setup() {
-  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v2(text,text,text,text,text,integer)') IS NOT NULL AS ready`
+  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v3(text,text,text,text,text,integer,boolean)') IS NOT NULL AS ready`
   if (installed.ready) return
   await sql`CREATE TABLE IF NOT EXISTS local_workers (
     owner_id text NOT NULL, host text NOT NULL, software text NOT NULL,
@@ -23,7 +23,7 @@ async function setup() {
   await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rf_ticket text,
     ADD COLUMN IF NOT EXISTS rf_until timestamptz, ADD COLUMN IF NOT EXISTS rf_attempt integer`
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS rf_active_ticket ON tasks(rf_ticket) WHERE rf_ticket IS NOT NULL`
-  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v2(owner_key text, machine text, operation text, ticket text, result_url text, scope_id integer)
+  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v3(owner_key text, machine text, operation text, ticket text, result_url text, scope_id integer, lan_ready boolean)
 RETURNS jsonb LANGUAGE plpgsql AS $body$
 DECLARE
   node local_workers%ROWTYPE;
@@ -44,8 +44,8 @@ BEGIN
     ) THEN RETURN NULL; END IF;
     SELECT * INTO j FROM jobs q
       WHERE q.manifest->>'local_owner'=owner_key AND (
-        (scope_id<=0 AND q.provider='renderfarm') OR
-        (scope_id=-1 AND q.provider='s3') OR
+        (scope_id<=0 AND q.provider='renderfarm' AND (lan_ready OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR
+        (scope_id=-1 AND (q.provider='s3' OR (q.provider='aws' AND q.manifest->>'render_mode'='hybrid'))) OR
         (scope_id>0 AND q.provider='aws' AND q.id=scope_id))
       AND NOT coalesce(q.held_for_card,false) AND NOT coalesce(q.held_for_debt,false)
       AND coalesce(q.gcs_scene_path,'')='' AND q.software=node.software
@@ -97,7 +97,7 @@ BEGIN
   END IF;
   SELECT q.* INTO j FROM jobs q JOIN tasks x ON x.job_id=q.id WHERE x.rf_ticket=ticket AND x.worker_host=machine
     AND q.manifest->>'local_owner'=owner_key AND q.status='running'
-    AND ((scope_id<=0 AND q.provider='renderfarm') OR (scope_id=-1 AND q.provider='s3')
+    AND ((scope_id<=0 AND q.provider='renderfarm' AND (lan_ready OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR (scope_id=-1 AND (q.provider='s3' OR (q.provider='aws' AND q.manifest->>'render_mode'='hybrid')))
       OR (scope_id>0 AND q.provider='aws' AND q.id=scope_id)) FOR UPDATE OF q;
   IF NOT FOUND THEN RETURN NULL; END IF;
   SELECT * INTO t FROM tasks WHERE job_id=j.id AND rf_ticket=ticket AND status='running'
@@ -116,6 +116,7 @@ BEGIN
       updated_at=now() WHERE id=j.id;
     RETURN 'true'::jsonb;
   END IF;
+  IF coalesce(j.manifest->>'storage'='lan',false) <> (result_url ~ '^lan://sha256/[0-9a-f]{64}$') THEN RETURN NULL; END IF;
   IF (j.provider IN ('s3','aws')) <> (result_url LIKE 's3://%') THEN RETURN NULL; END IF;
   UPDATE tasks SET status='done',completed_at=now(),output_url=result_url,rf_ticket=NULL,rf_until=NULL WHERE id=t.id;
   SELECT count(*) FILTER (WHERE status<>'done'), jsonb_agg(output_url ORDER BY frame_index) FILTER (WHERE status='done')
@@ -195,7 +196,7 @@ async function workerRequest(user:{sub:string},data:Record<string,any>,scope:num
       const [task]=await sql`SELECT j.id,j.provider,t.frame_number FROM jobs j JOIN tasks t ON t.job_id=j.id
         WHERE j.manifest->>'local_owner'=${user.sub} AND t.rf_ticket=${ticket} AND t.worker_host=${host}
           AND t.status='running' AND t.rf_until>now() AND j.status='running'
-          AND ((j.provider='s3' AND ${scope}=-1) OR (j.provider='aws' AND j.id=${scope}))`
+          AND (((j.provider='s3' OR (j.provider='aws' AND j.manifest->>'render_mode'='hybrid')) AND ${scope}=-1) OR (j.provider='aws' AND j.id=${scope}))`
       if(!task) return NextResponse.json({accepted:false},{status:409})
       const store=await import('@/lib/infra/storage')
       if(data.action==='output'){
@@ -205,12 +206,13 @@ async function workerRequest(user:{sub:string},data:Record<string,any>,scope:num
       if(!key.includes('/'+ticket+'/') || !key.endsWith('/frame_'+String(task.frame_number).padStart(4,'0')+'.png')
           || !(await store.checkObject(key,undefined,key.split('/').at(-2)))) return NextResponse.json({accepted:false},{status:409})
     } else if (data.action==='finish' && (scope>0 || typeof data.url!=='string' ||
-        !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(data.url))) {
+        !/^lan:\/\/sha256\/[a-f0-9]{64}$/.test(data.url) && !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(data.url))) {
       return NextResponse.json({}, {status:400})
     }
-    const [row] = await sql`SELECT rf_local_frame_v2(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''},${scope}) AS result`
+    const [row] = await sql`SELECT rf_local_frame_v3(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''},${scope},${data.lanReady===true || data.lan===true}) AS result`
     if(data.action!=='claim') return NextResponse.json({accepted:row.result===true})
     const job=row.result
+    if(job?.manifest?.storage==='lan') job.storage='lan'
     if(job && ['aws','s3'].includes(job.provider)){
       const {resolveManifest}=await import('@/lib/infra/storage')
       await resolveManifest(user.sub,job.manifest)
@@ -229,7 +231,7 @@ async function workerRequest(user:{sub:string},data:Record<string,any>,scope:num
     SELECT id FROM jobs
     WHERE NOT EXISTS (SELECT 1 FROM local_workers WHERE owner_id=${user.sub} AND protocol=2)
       AND manifest->>'local_owner' = ${user.sub}
-      AND provider='renderfarm' AND status IN ('pending','queued')
+      AND provider='renderfarm' AND manifest->>'storage' IS DISTINCT FROM 'lan' AND status IN ('pending','queued')
       AND NOT COALESCE(held_for_card,false) AND NOT COALESCE(held_for_debt,false)
       AND COALESCE(gcs_scene_path,'')='' AND software=${software}
       AND manifest->>'layout'='blender-tree-v1'

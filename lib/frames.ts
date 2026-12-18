@@ -29,9 +29,12 @@ export function isValidFrameSpec(spec: string): boolean {
 /** Chunk frames into groups of size chunkSize. Returns array of [startFrame, endFrame] tuples. */
 export function chunkFrames(frames: number[], chunkSize: number): [number, number][] {
   const chunks: [number, number][] = []
-  for (let i = 0; i < frames.length; i += chunkSize) {
-    const slice = frames.slice(i, i + chunkSize)
-    chunks.push([slice[0], slice[slice.length - 1]])
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 1) throw Error('Invalid chunk size')
+  for (let i = 0; i < frames.length;) {
+    let end = i + 1
+    while (end < frames.length && end - i < chunkSize && frames[end] === frames[end - 1] + 1) end++
+    chunks.push([frames[i], frames[end - 1]])
+    i = end
   }
   return chunks
 }

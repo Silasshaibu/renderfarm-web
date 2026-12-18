@@ -15,6 +15,8 @@ export async function GET(req:NextRequest){
       (SELECT checked>now()-interval '3 minutes' FROM rf_ec2_guard WHERE id=1) AS watchdog
       FROM rf_ec2_runs`
     const jobs=await sql`SELECT j.id,j.job_number AS "jobNumber",j.title,j.status,j.provider,
+      j.manifest->>'storage' AS storage, j.manifest->>'render_mode' AS mode,
+      CASE WHEN j.manifest->>'budget_cents' ~ '^[0-9]{1,9}$' THEN (j.manifest->>'budget_cents')::int END AS budget,
       j.assets_uploaded AS assets,jsonb_array_length(coalesce(j.outputs,'[]'::jsonb)) AS outputs,
       (SELECT coalesce(sum(r.cents),0)::int FROM rf_ec2_runs r WHERE r.job_id=j.id) AS spent
       FROM jobs j WHERE (j.manifest->>'local_owner'=${owner} AND j.provider IN ('aws','s3','renderfarm'))

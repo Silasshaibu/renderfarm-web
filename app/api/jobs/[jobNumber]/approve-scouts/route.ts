@@ -23,6 +23,9 @@ export async function POST(req: NextRequest, context: Context) {
   if (!rows.length) return NextResponse.json({ message: 'Job not found' }, { status: 404 })
 
   const job          = rows[0] as Record<string, unknown>
+  if (!user.isAdmin && String(job.user_id) !== String(user.sub)) {
+    return NextResponse.json({ message: 'Forbidden' }, { status: 403 })
+  }
   const jobId        = String(job.id)
   const jobIdInt     = Number(job.id)
   const gcsScenePath = job.gcs_scene_path as string

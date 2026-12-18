@@ -1,3 +1,6 @@
+import { scheduled, enqueue } from '@/lib/gcp/queue'
+import { checkGooglePlan, googleReservation } from './budget'
+import { sql } from '@/lib/db'
 import { computeClient, GCP_PROJECT, GCP_ZONE, RENDER_IMAGE, GCP_BUCKET } from './clients'
 
 export interface RenderTaskConfig {
@@ -10,6 +13,7 @@ export interface RenderTaskConfig {
   preemptible : boolean
   software    : string   // e.g. 'blender-4-1' — maps to /opt/blender/blender-4-1/blender
   // Legacy single-frame compat — derived from startFrame when not provided
+  attempt?: number
   frameNumber?: number
 }
 
@@ -20,6 +24,7 @@ export interface RenderTaskConfig {
  */
 function blenderBin(software: string): string {
   const known = [
+    'blender-5-2',
     'blender-4-2-lts',
     'blender-4-1',
     'blender-4-0',
@@ -52,6 +57,9 @@ const MACHINE_TYPE_MAP: Record<string, {
   // ── L4 24 GB (g2-standard family) ───────────────────────────────────────────
   'l4-1':        { gcpType: 'g2-standard-8' },
   // ── T4 16 GB — attached accelerator on n1-standard-4 ────────────────────────
+  'n1-4': { gcpType: 'n1-standard-4' },
+  'n1-8': { gcpType: 'n1-standard-8' },
+  'n1-16': { gcpType: 'n1-standard-16' },
   't4-1': {
     gcpType    : 'n1-standard-4',
     accelerator: { type: `zones/${GCP_ZONE}/acceleratorTypes/nvidia-tesla-t4`, count: 1 },
@@ -77,7 +85,7 @@ function buildStartupScript(
   const outputPath   = `/mnt/render/output/${jobId}`
   const blender      = blenderBin(software)
   const isMultiFrame = endFrame > startFrame
-  const cyclesDevice = useGpu ? '--cycles-device CUDA' : ''
+  const cyclesDevice = useGpu ? '-- --cycles-device CUDA' : ''
   const gpuInit      = useGpu ? `
 # ── GPU: initialise CUDA / verify driver ──────────────────────────────────────
 nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1; }
@@ -86,19 +94,12 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
   // For a single frame use -f; for a range use -s/-e/-a (animation mode)
   const renderCmd = isMultiFrame
     ? `${blender} -b /mnt/render/${gcsScenePath} \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${outputPath}/####" \\
   -s ${startFrame} -e ${endFrame} \\
-  -F PNG -a`
+  -j 1 -a ${cyclesDevice}`
     : `${blender} -b /mnt/render/${gcsScenePath} \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${outputPath}/####" \\
-  -f ${startFrame} \\
-  -F PNG`
+  -f ${startFrame} ${cyclesDevice}`
 
   // Local paths — all work done on fast local NVMe disk
   const localScene  = `/tmp/scene_${jobId}_${chunkIndex}.blend`
@@ -108,32 +109,35 @@ nvidia-smi || { echo "ERROR: nvidia-smi failed — GPU driver not ready"; exit 1
   // --python rf_remap.py runs after the file loads and before render, remapping
   // dependency asset paths to where we downloaded them (no-op if none).
   const renderCmdLocal = isMultiFrame
-    ? `${blender} -b "${localScene}" \\
+    ? `${blender} -b "$RF_SCENE" \\
   --python /tmp/rf_remap.py \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${localOutput}/####" \\
   -s ${startFrame} -e ${endFrame} \\
-  -F PNG -a`
-    : `${blender} -b "${localScene}" \\
+  -j 1 -a ${cyclesDevice}`
+    : `${blender} -b "$RF_SCENE" \\
   --python /tmp/rf_remap.py \\
-  --python-expr "import bpy; bpy.context.scene.cycles.use_denoising = False" \\
-  -E CYCLES \\
-  ${cyclesDevice} \\
   -o "${localOutput}/####" \\
-  -f ${startFrame} \\
-  -F PNG`
+  -f ${startFrame} ${cyclesDevice}`
 
   return `#!/bin/bash
 set -e
+# Clean up failed startup/render attempts as well as successful renders.
+cleanup_worker() {
+  local meta=http://metadata.google.internal/computeMetadata/v1/instance
+  local name=$(curl -fsS --max-time 10 "$meta/name" -H "Metadata-Flavor: Google")
+  local zone=$(curl -fsS --max-time 10 "$meta/zone" -H "Metadata-Flavor: Google" | awk -F/ '{print $NF}')
+  if [ -n "$name" ] && [ -n "$zone" ]; then
+    gcloud compute instances delete "$name" --zone="$zone" --quiet
+  fi
+}
+trap cleanup_worker EXIT
 ${gpuInit}
 # ── 1. Signal render start (retry up to 5×, never abort render if it fails) ───
 for _i in 1 2 3 4 5; do
   _r=$(curl -s -o /dev/null -w "%{http_code}" -X POST ${appUrl}/api/gcp/task-start \\
     -H "Content-Type: application/json" \\
     -H "Authorization: Bearer ${internalSecret}" \\
-    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"startFrame":${startFrame},"endFrame":${endFrame}}')
+    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"attempt":${config.attempt ?? 0},"startFrame":${startFrame},"endFrame":${endFrame}}')
   [ "$_r" = "200" ] && break
   echo "task-start attempt $_i failed (HTTP $_r), retrying in 3s..."
   sleep 3
@@ -147,31 +151,66 @@ echo "Scene downloaded: $(du -sh ${localScene} | cut -f1)"
 
 # ── 2b. Download dependency assets + build a path-remap map ────────────────────
 mkdir -p /tmp/rf_assets
-curl -s -H "Authorization: Bearer ${internalSecret}" \\
-  "${appUrl}/api/gcp/job-assets?jobId=${jobId}" -o /tmp/rf_assets.json || echo '[]' > /tmp/rf_assets.json
+curl --retry 3 -fsS -H "Authorization: Bearer ${internalSecret}" \\
+  "${appUrl}/api/gcp/job-assets?jobId=${jobId}" -o /tmp/rf_assets.json
 
 cat > /tmp/rf_fetch.py <<'PYEOF'
-import json, os, urllib.request
-try:
-    assets = json.load(open("/tmp/rf_assets.json"))
-except Exception:
-    assets = []
-mapping = {}
-for a in assets:
-    url  = a.get("blob_url"); name = a.get("name") or ""
-    if not url or not name:
-        continue
-    dest = os.path.join("/tmp/rf_assets", name)
-    try:
-        urllib.request.urlretrieve(url, dest)
-        mapping[name] = dest
-        print("fetched asset:", name)
-    except Exception as e:
-        print("WARN asset fetch failed:", name, e)
-json.dump(mapping, open("/tmp/rf_remap_map.json", "w"))
-print("assets ready:", len(mapping))
+import hashlib, json, os, shutil, urllib.request, subprocess
+from pathlib import Path
+
+def target(root, rel):
+    if not isinstance(rel, str) or any(c in rel for c in ('\\\\', ':', '\\n', '\\r')) or any(p in ('', '.', '..') for p in rel.split('/')):
+        raise ValueError('Invalid dependency path')
+    dest = (root / rel).resolve()
+    dest.relative_to(root)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
+
+def stage(payload, scene, root):
+    root = Path(root).resolve()
+    structured = isinstance(payload, dict) and payload.get("layout") == "blender-tree-v1"
+    assets = payload["assets"] if structured else payload
+    mapping = {}
+    if structured:
+        dest = target(root, payload["scene_path"])
+        if dest.suffix.lower() != '.blend':
+            raise ValueError('Invalid main scene')
+        shutil.move(str(scene), str(dest))
+        scene = dest
+        if payload.get('scene_sha256'):
+            digest = hashlib.sha256()
+            with scene.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != payload["scene_sha256"]:
+                raise ValueError("Main scene hash mismatch")
+    for item in assets:
+        dest = target(root, item["rel_path"] if structured else item["name"])
+        if structured and dest.exists():
+            raise ValueError('Duplicate dependency path')
+        if "gcs_path" in item:
+            subprocess.run(["gsutil", "cp", "gs://${GCP_BUCKET}/" + item["gcs_path"], str(dest)], check=True)
+        else:
+            urllib.request.urlretrieve(item["blob_url"], str(dest))
+        if structured:
+            digest = hashlib.sha256()
+            with dest.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(block)
+            if digest.hexdigest() != item["sha256"]:
+                raise ValueError("Asset hash mismatch: " + item["rel_path"])
+        else:
+            mapping[item["name"]] = str(dest)
+    return str(scene), mapping
+with open("/tmp/rf_assets.json") as f:
+    scene, mapping = stage(json.load(f), "${localScene}", "/tmp/rf_assets")
+with open("/tmp/rf_remap_map.json", "w") as f:
+    json.dump(mapping, f)
+with open("/tmp/rf_scene_path", "w") as f:
+    f.write(scene)
 PYEOF
-python3 /tmp/rf_fetch.py || echo "asset fetch step failed (continuing)"
+python3 /tmp/rf_fetch.py
+RF_SCENE=$(cat /tmp/rf_scene_path)
 
 # remap.py runs inside Blender (--python) before the render to fix asset paths
 cat > /tmp/rf_remap.py <<'PYEOF'
@@ -220,7 +259,7 @@ for _i in 1 2 3 4 5; do
   _r=$(curl -s -o /dev/null -w "%{http_code}" -X POST ${appUrl}/api/gcp/task-complete \\
     -H "Content-Type: application/json" \\
     -H "Authorization: Bearer ${internalSecret}" \\
-    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"startFrame":${startFrame},"endFrame":${endFrame},"status":"complete","machineType":"${config.machineType}"}')
+    -d '{"jobId":"${jobId}","chunkIndex":${chunkIndex},"attempt":${config.attempt ?? 0},"startFrame":${startFrame},"endFrame":${endFrame},"status":"complete","machineType":"${config.machineType}"}')
   [ "$_r" = "200" ] && break
   echo "task-complete attempt $_i failed (HTTP $_r), retrying in 3s..."
   sleep 3
@@ -231,9 +270,6 @@ rm -f "${localScene}"
 rm -rf "${localOutput}"
 
 # ── 7. Self-delete this VM (billing stops immediately) ────────────────────────
-INSTANCE_NAME=$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/name" -H "Metadata-Flavor: Google")
-ZONE=$(curl -s "http://metadata.google.internal/computeMetadata/v1/instance/zone" -H "Metadata-Flavor: Google" | awk -F/ '{print $NF}')
-gcloud compute instances delete "$INSTANCE_NAME" --zone="$ZONE" --quiet
 `
 }
 
@@ -246,7 +282,14 @@ export async function spawnRenderVM(
   appUrl: string,
   internalSecret: string
 ): Promise<string> {
-  const vmName = `render-${config.jobId.slice(0, 8)}-c${config.chunkIndex}`.toLowerCase()
+  const [job] = await sql`SELECT user_id, manifest, gcs_scene_path FROM jobs
+    WHERE id=${config.jobId} AND provider='gcp' AND status NOT IN ('failed','killed','complete','success')`
+  if (!job || job.gcs_scene_path !== config.gcsScenePath || job.manifest?.machine_type !== config.machineType)
+    throw Error('Google Cloud job configuration mismatch')
+  const error = checkGooglePlan(job.manifest, config.machineType, 1, String(job.user_id), config.gcsScenePath)
+  if (error) throw Error(error)
+  const reservation = googleReservation(config.machineType)
+  const vmName = `render-${config.attempt ? config.jobId : config.jobId.slice(0, 8)}-c${config.chunkIndex}`.toLowerCase()
 
   const resolved    = MACHINE_TYPE_MAP[config.machineType]
   const gcpType     = resolved?.gcpType    ?? config.machineType
@@ -284,12 +327,16 @@ export async function spawnRenderVM(
     }],
 
     scheduling: {
-      preemptible      : config.preemptible,
+      provisioningModel: config.preemptible ? 'SPOT' : 'STANDARD',
+      maxRunDuration: {seconds: reservation.seconds},
+      instanceTerminationAction: 'DELETE',
+      automaticRestart: false,
       onHostMaintenance: mustTerminate ? 'TERMINATE' : 'MIGRATE',
     },
 
     labels: {
-      'job-id'     : config.jobId.slice(0, 8),
+      'job-id'     : config.attempt ? config.jobId : config.jobId.slice(0, 8),
+      'attempt'    : String(config.attempt ?? 0),
       'chunk'      : String(config.chunkIndex),
       'start-frame': String(config.startFrame),
       'end-frame'  : String(config.endFrame),
@@ -305,6 +352,15 @@ export async function spawnRenderVM(
     }]
   }
 
+  // One atomic debit per launch, including retries. An ambiguous insert keeps its reservation.
+  await sql`CREATE TABLE IF NOT EXISTS gcp_job_reservations (
+    job_id TEXT PRIMARY KEY, budget_cents BIGINT NOT NULL, reserved_cents BIGINT NOT NULL)`
+  const debited = await sql`INSERT INTO gcp_job_reservations(job_id,budget_cents,reserved_cents)
+    VALUES (${config.jobId}, ${job.manifest.budget_cents}, ${reservation.cents})
+    ON CONFLICT (job_id) DO UPDATE SET reserved_cents = gcp_job_reservations.reserved_cents + EXCLUDED.reserved_cents
+    WHERE gcp_job_reservations.reserved_cents + EXCLUDED.reserved_cents <= LEAST(gcp_job_reservations.budget_cents,EXCLUDED.budget_cents)
+    RETURNING reserved_cents`
+  if (!debited.length) throw Error('Google Cloud compute budget exhausted')
   await computeClient.insert({ project: GCP_PROJECT, zone: GCP_ZONE, instanceResource })
   console.log(`VM spawned: ${vmName} (frames ${config.startFrame}-${config.endFrame}, gcpType=${gcpType}, gpu=${useGpu})`)
   return vmName
@@ -326,6 +382,10 @@ export async function spawnChunkVMs(
   internalSecret: string,
   software      : string  = 'blender-4-1',
 ): Promise<string[]> {
+  if (scheduled()) {
+    await enqueue(sql, jobId, chunks.map(c => c.index), { gcsScenePath, machineType, preemptible, software })
+    return []
+  }
   const vmNames = await Promise.all(
     chunks.map(chunk =>
       spawnRenderVM(

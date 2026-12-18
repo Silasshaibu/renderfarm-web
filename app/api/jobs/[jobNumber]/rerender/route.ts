@@ -202,7 +202,7 @@ export async function POST(req: NextRequest, { params }: Params) {
 
   for (let i = 0; i < chunks.length; i++) {
     const [sf, ef] = chunks[i]
-    const isScout  = hasScouts && chunks[i].some(f => scoutSet.has(f))
+    const isScout  = hasScouts && [...scoutSet].some(f => f >= sf && f <= ef)
     const status   = hasScouts && !isScout ? 'held' : 'pending'
     await sql`
       INSERT INTO tasks (job_id, frame_index, frame_number, chunk_index, start_frame, end_frame, status)
@@ -230,7 +230,7 @@ export async function POST(req: NextRequest, { params }: Params) {
 
       await spawnChunkVMs(
         String(newJobId),
-        taskChunks,
+        taskChunks.filter(c => !hasScouts || c.isScout),
         gcsPath,
         machineType,
         preemptible,
