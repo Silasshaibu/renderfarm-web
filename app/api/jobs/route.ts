@@ -69,6 +69,7 @@ export async function GET(req: NextRequest) {
       LEFT JOIN tasks t  ON t.job_id  = j.id
         AND t.started_at IS NOT NULL AND t.completed_at IS NOT NULL
       WHERE j.job_number = ${jobNumber}
+        AND (COALESCE(j.provider,'') NOT IN ('aws','s3') OR j.manifest->>'local_owner'=${user.sub})
       GROUP BY j.id
       LIMIT 1
     `
@@ -84,6 +85,7 @@ export async function GET(req: NextRequest) {
     LEFT JOIN tasks tc ON tc.job_id = j.id
     LEFT JOIN tasks t  ON t.job_id  = j.id
       AND t.started_at IS NOT NULL AND t.completed_at IS NOT NULL
+    WHERE COALESCE(j.provider,'') NOT IN ('aws','s3') OR j.manifest->>'local_owner'=${user.sub}
     GROUP BY j.id
     ORDER BY j.created_at DESC
   `
@@ -149,7 +151,7 @@ export async function POST(req: NextRequest) {
     assets_total?:       number
     assets_uploaded?:    number
     status_description?: string
-    provider?:           string   // 'renderfarm' | 'gcp'
+    provider?:           string   // renderfarm, gcp, s3 (local) or aws (EC2)
     gcs_scene_path?:     string   // GCS path after direct upload e.g. jobs/abc/scene.blend
     machine_type?:       string   // GCP machine type e.g. 'n1-standard-4'
     preemptible?:        boolean
@@ -159,6 +161,15 @@ export async function POST(req: NextRequest) {
     chunk_size?:         number           // top-level field sent by Blender addon
     scout_frames?:       string           // top-level field sent by Blender addon
     use_scout_frames?:   boolean          // top-level field sent by Blender addon
+  }
+
+  if (data.provider==='s3' || data.provider==='aws') {
+    if(data.gcs_scene_path || data.manifest?.layout!=='blender-tree-v1' || data.manifest?.storage!=='s3')
+      return NextResponse.json({message:'Expected a private Blender tree'}, {status:400})
+    const {settings,principal,failure}=await import('@/lib/infra/config')
+    try {
+      if(!settings().s3 || !(await principal(req)).allowed) return NextResponse.json({message:'S3 access disabled'}, {status:403})
+    } catch(error){ return failure(error) }
   }
 
   // ── Project validation — every job must belong to an active project ─────────
@@ -204,7 +215,9 @@ export async function POST(req: NextRequest) {
   // read transiently for the GCP dispatch branch below and never survived to storage.
   const manifestObj: Record<string, unknown> = data.manifest ? { ...data.manifest } : {}
   delete manifestObj.local_owner
-  if ((data.provider ?? 'renderfarm') === 'renderfarm' && manifestObj.layout === 'blender-tree-v1') {
+  delete manifestObj.storage_owner
+  if (data.provider === 'gcp' || data.gcs_scene_path) manifestObj.storage_owner = String(user.sub)
+  if (['renderfarm','s3','aws'].includes(data.provider ?? 'renderfarm') && manifestObj.layout === 'blender-tree-v1') {
     manifestObj.local_owner = String(user.sub)
   }
   if (data.chunk_size !== undefined && manifestObj.chunk_size === undefined) {
@@ -497,7 +510,10 @@ export async function PATCH(req: NextRequest) {
   if (body.manifest && (Array.isArray(body.manifest) || typeof body.manifest !== 'object')) {
     return NextResponse.json({ message: 'Expected manifest object' }, { status: 400 })
   }
-  if (body.manifest) delete body.manifest.local_owner
+  if (body.manifest) {
+    delete body.manifest.local_owner
+    delete body.manifest.storage_owner
+  }
   const manifestPatch = body.manifest ? JSON.stringify(body.manifest) : null
 
   const rows = await sql`

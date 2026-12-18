@@ -8,7 +8,7 @@ function registry() {
 }
 
 async function setup() {
-  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v1(text,text,text,text,text)') IS NOT NULL AS ready`
+  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v2(text,text,text,text,text,integer)') IS NOT NULL AS ready`
   if (installed.ready) return
   await sql`CREATE TABLE IF NOT EXISTS local_workers (
     owner_id text NOT NULL, host text NOT NULL, software text NOT NULL,
@@ -23,7 +23,7 @@ async function setup() {
   await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rf_ticket text,
     ADD COLUMN IF NOT EXISTS rf_until timestamptz, ADD COLUMN IF NOT EXISTS rf_attempt integer`
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS rf_active_ticket ON tasks(rf_ticket) WHERE rf_ticket IS NOT NULL`
-  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v1(owner_key text, machine text, operation text, ticket text, result_url text)
+  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v2(owner_key text, machine text, operation text, ticket text, result_url text, scope_id integer)
 RETURNS jsonb LANGUAGE plpgsql AS $body$
 DECLARE
   node local_workers%ROWTYPE;
@@ -43,7 +43,10 @@ BEGIN
       AND x.status='running' AND x.rf_until>now()
     ) THEN RETURN NULL; END IF;
     SELECT * INTO j FROM jobs q
-      WHERE q.manifest->>'local_owner'=owner_key AND q.provider='renderfarm'
+      WHERE q.manifest->>'local_owner'=owner_key AND (
+        (scope_id<=0 AND q.provider='renderfarm') OR
+        (scope_id=-1 AND q.provider='s3') OR
+        (scope_id>0 AND q.provider='aws' AND q.id=scope_id))
       AND NOT coalesce(q.held_for_card,false) AND NOT coalesce(q.held_for_debt,false)
       AND coalesce(q.gcs_scene_path,'')='' AND q.software=node.software
       AND q.manifest->>'layout'='blender-tree-v1'
@@ -89,11 +92,13 @@ BEGIN
     UPDATE jobs SET status='running',worker_host=machine,updated_at=now(),
       status_description='Rendering frame '||t.frame_number||' on '||machine WHERE id=j.id;
     UPDATE local_workers SET active_job=j.job_number||' / '||t.frame_number WHERE owner_id=owner_key AND host=machine;
-    RETURN jsonb_build_object('id',j.id,'jobNumber',j.job_number,'manifest',j.manifest,'frame',t.frame_number,
+    RETURN jsonb_build_object('id',j.id,'provider',j.provider,'jobNumber',j.job_number,'manifest',j.manifest,'frame',t.frame_number,
       'lease',ticket,'attempt',t.rf_attempt+1,'threads',node.threads,'minutes',node.minutes,'allowGpu',node.allow_gpu AND node.gpu);
   END IF;
   SELECT q.* INTO j FROM jobs q JOIN tasks x ON x.job_id=q.id WHERE x.rf_ticket=ticket AND x.worker_host=machine
-    AND q.manifest->>'local_owner'=owner_key AND q.status='running' FOR UPDATE OF q;
+    AND q.manifest->>'local_owner'=owner_key AND q.status='running'
+    AND ((scope_id<=0 AND q.provider='renderfarm') OR (scope_id=-1 AND q.provider='s3')
+      OR (scope_id>0 AND q.provider='aws' AND q.id=scope_id)) FOR UPDATE OF q;
   IF NOT FOUND THEN RETURN NULL; END IF;
   SELECT * INTO t FROM tasks WHERE job_id=j.id AND rf_ticket=ticket AND status='running'
     AND worker_host=machine AND rf_until>clock_timestamp() FOR UPDATE;
@@ -111,6 +116,7 @@ BEGIN
       updated_at=now() WHERE id=j.id;
     RETURN 'true'::jsonb;
   END IF;
+  IF (j.provider IN ('s3','aws')) <> (result_url LIKE 's3://%') THEN RETURN NULL; END IF;
   UPDATE tasks SET status='done',completed_at=now(),output_url=result_url,rf_ticket=NULL,rf_until=NULL WHERE id=t.id;
   SELECT count(*) FILTER (WHERE status<>'done'), jsonb_agg(output_url ORDER BY frame_index) FILTER (WHERE status='done')
     INTO remaining,files FROM tasks WHERE job_id=j.id AND rf_attempt IS NOT NULL;
@@ -133,9 +139,32 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
-  const user = await verifyToken(req)
-  if (!user) return NextResponse.json({}, {status:401})
-  const data = await req.json().catch(() => null)
+  try {
+    if (req.nextUrl?.pathname==='/api/aws/worker') {
+      const {identity,reconcile}=await import('@/lib/infra/ec2')
+      const run=await identity((req.headers.get('authorization')||'').replace(/^Bearer /,''))
+      const body=await req.json().catch(()=>null)
+      if(body?.action==='idle') return NextResponse.json(await reconcile(run.owner_id,run.id))
+      if(body?.protocol!==2 || body.action==='configure') return NextResponse.json({}, {status:403})
+      return await workerRequest({sub:run.owner_id},{...body,host:'ec2-'+run.id},run.job_id)
+    }
+    const user=await verifyToken(req)
+    if(!user) return NextResponse.json({}, {status:401})
+    const body=await req.json().catch(()=>null)
+    if(body?.storage==='s3' && body.protocol===2 && process.env.RF_S3_ENABLED==='true'){
+      const {principal}=await import('@/lib/infra/config')
+      const caller=await principal(req)
+      if(caller.allowed) return await workerRequest(user,body,-1)
+    }
+    return await workerRequest(user,body,0)
+  } catch(error) {
+    const {failure}=await import('@/lib/infra/config')
+    return failure(error)
+  }
+}
+
+// scope 0 = existing local storage, -1 = S3-capable desktop, positive = one reserved AWS job.
+async function workerRequest(user:{sub:string},data:Record<string,any>,scope:number) {
   if (data?.action === 'configure') {
     const { host, threads, paused, minutes, allow_gpu } = data
     if (typeof host !== 'string' || !Number.isInteger(threads) || threads < 0 || threads > 1024 ||
@@ -148,7 +177,7 @@ export async function POST(req: NextRequest) {
   }
   if (typeof data?.host !== 'string' || !/^[\w.-]{1,128}$/.test(data.host) ||
       typeof data.software !== 'string' || !/^blender-\d+-\d+$/.test(data.software) ||
-      typeof data.gpu !== 'boolean' || !['claim','heartbeat','renew','finish','fail','register'].includes(data.action) ||
+      typeof data.gpu !== 'boolean' || !['claim','heartbeat','renew','finish','fail','register','output'].includes(data.action) ||
       (data.active && (typeof data.active !== 'string' || data.active.length > 64))) {
     return NextResponse.json({message:'Invalid worker'}, {status:400})
   }
@@ -161,12 +190,37 @@ export async function POST(req: NextRequest) {
     await sql`UPDATE local_workers SET protocol=2 WHERE owner_id=${user.sub} AND host=${host}`
     if (data.action === 'heartbeat' || data.action === 'register') return NextResponse.json({job:null, protocol:2})
     const ticket = data.action === 'claim' ? crypto.randomUUID() : data.lease
-    if (typeof ticket !== 'string' || ticket.length !== 36 ||
-        (data.action === 'finish' && (typeof data.url !== 'string' || !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(data.url)))) {
+    if(typeof ticket!=='string' || !/^[a-f0-9-]{36}$/.test(ticket)) return NextResponse.json({}, {status:400})
+    if (data.action==='output' || (data.action==='finish' && data.url?.startsWith('s3://'))) {
+      const [task]=await sql`SELECT j.id,j.provider,t.frame_number FROM jobs j JOIN tasks t ON t.job_id=j.id
+        WHERE j.manifest->>'local_owner'=${user.sub} AND t.rf_ticket=${ticket} AND t.worker_host=${host}
+          AND t.status='running' AND t.rf_until>now() AND j.status='running'
+          AND ((j.provider='s3' AND ${scope}=-1) OR (j.provider='aws' AND j.id=${scope}))`
+      if(!task) return NextResponse.json({accepted:false},{status:409})
+      const store=await import('@/lib/infra/storage')
+      if(data.action==='output'){
+        return NextResponse.json(await store.outputUpload(user.sub,task.id,ticket,task.frame_number,data.size,data.sha256))
+      }
+      const key=store.outputKey(user.sub,task.id,data.url)
+      if(!key.includes('/'+ticket+'/') || !key.endsWith('/frame_'+String(task.frame_number).padStart(4,'0')+'.png')
+          || !(await store.checkObject(key,undefined,key.split('/').at(-2)))) return NextResponse.json({accepted:false},{status:409})
+    } else if (data.action==='finish' && (scope>0 || typeof data.url!=='string' ||
+        !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(data.url))) {
       return NextResponse.json({}, {status:400})
     }
-    const [row] = await sql`SELECT rf_local_frame_v1(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''}) AS result`
-    return NextResponse.json(data.action === 'claim' ? {job:row.result} : {accepted:row.result === true})
+    const [row] = await sql`SELECT rf_local_frame_v2(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''},${scope}) AS result`
+    if(data.action!=='claim') return NextResponse.json({accepted:row.result===true})
+    const job=row.result
+    if(job && ['aws','s3'].includes(job.provider)){
+      const {resolveManifest}=await import('@/lib/infra/storage')
+      await resolveManifest(user.sub,job.manifest)
+      job.storage='s3'
+    }
+    if(!job && scope>0){
+      const [waiting]=await sql`SELECT id FROM jobs WHERE id=${scope} AND status='running'`
+      if(waiting) return NextResponse.json({job:null,retryAfter:20})
+    }
+    return NextResponse.json({job})
   }
   if (data.action !== 'claim' || data.active) return NextResponse.json({job:null})
 

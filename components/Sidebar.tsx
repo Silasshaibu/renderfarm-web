@@ -25,6 +25,14 @@ const IconJobs = () => (
   </svg>
 )
 
+const IconInfrastructure = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+    <rect x="3" y="3" width="18" height="7" rx="2" />
+    <rect x="3" y="14" width="18" height="7" rx="2" />
+    <path d="M7 6.5h1m-1 11h1" />
+  </svg>
+)
+
 const IconUsage = () => (
   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
@@ -117,6 +125,7 @@ const SunburstIcon = () => (
 // ---------------------------------------------------------------------------
 const NAV_ITEMS: NavItem[] = [
   { label: 'Jobs',             href: '/',                 icon: <IconJobs /> },
+  { label: 'Infrastructure',   href: '/infrastructure',   icon: <IconInfrastructure /> },
   { label: 'Usage',            href: '/usage',            icon: <IconUsage /> },
   { label: 'Calculator',       href: '/calculator',       icon: <IconCalculator /> },
   { label: 'Profile',          href: '/profile',          icon: <IconProfile /> },
