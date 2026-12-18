@@ -3,6 +3,7 @@
 import { useState, useEffect } from 'react'
 import { usePathname } from 'next/navigation'
 import Sidebar from './Sidebar'
+import ConnectBlender from './ConnectBlender'
 import AnnouncementBanner from './AnnouncementBanner'
 
 const YEAR = new Date().getFullYear()
@@ -155,6 +156,7 @@ export default function ShellClient({ children }: { children: React.ReactNode })
           <div className="flex items-center gap-4 text-sm ml-auto">
 
             <div className="flex items-center gap-2">
+              <ConnectBlender />
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none"
                 stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
                 <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
