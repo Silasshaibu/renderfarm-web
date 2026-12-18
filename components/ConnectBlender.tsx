@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import ApproveDevice from './ApproveDevice'
 import { getToken } from '@/lib/auth'
 
 export default function ConnectBlender() {
@@ -13,7 +14,7 @@ export default function ConnectBlender() {
   }, [code])
 
   async function connect() {
-    setMessage('Creating code…')
+    setMessage('Creating codeâ€¦')
     try {
       const response = await fetch('/api/auth/pair', {
         method: 'POST', headers: { Authorization: 'Bearer ' + getToken(), 'Content-Type': 'application/json' },
@@ -28,8 +29,8 @@ export default function ConnectBlender() {
     }
   }
 
-  return <div className="relative">
-    <button type="button" className="text-blue-400 hover:underline" disabled={!!code || message === 'Creating code…'} onClick={connect}>Connect Blender</button>
+  return <><ApproveDevice /><div className="relative">
+    <button type="button" className="text-blue-400 hover:underline" disabled={!!code || message === 'Creating codeâ€¦'} onClick={connect}>Connect Blender</button>
     {(code || message) && <section role="status" className="absolute right-0 top-full z-50 mt-3 w-72 rounded-lg border border-gray-600 bg-gray-900 p-4 text-sm text-white shadow-xl">
       {code ? <>
         <p>Paste this code into Connect in Blender or Companion on this PC. Both apps will use your account.</p>
@@ -38,5 +39,5 @@ export default function ConnectBlender() {
       </> : message}
       <button className="mt-3 block underline" onClick={() => { setCode(''); setMessage('') }}>Close</button>
     </section>}
-  </div>
+  </div></>
 }
