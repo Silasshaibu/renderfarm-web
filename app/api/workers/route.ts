@@ -1,3 +1,4 @@
+import { recordAttempt } from '@/lib/render-monitor'
 import { NextRequest, NextResponse } from 'next/server'
 import { verifyToken } from '@/lib/auth-server'
 import { sql } from '@/lib/db'
@@ -8,7 +9,7 @@ function registry() {
 }
 
 async function setup() {
-  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v3(text,text,text,text,text,integer,boolean)') IS NOT NULL AS ready`
+  const [installed] = await sql`SELECT to_regprocedure('rf_local_frame_v4(text,text,text,text,text,integer,boolean,jsonb)') IS NOT NULL AS ready`
   if (installed.ready) return
   await sql`CREATE TABLE IF NOT EXISTS local_workers (
     owner_id text NOT NULL, host text NOT NULL, software text NOT NULL,
@@ -23,7 +24,7 @@ async function setup() {
   await sql`ALTER TABLE tasks ADD COLUMN IF NOT EXISTS rf_ticket text,
     ADD COLUMN IF NOT EXISTS rf_until timestamptz, ADD COLUMN IF NOT EXISTS rf_attempt integer`
   await sql`CREATE UNIQUE INDEX IF NOT EXISTS rf_active_ticket ON tasks(rf_ticket) WHERE rf_ticket IS NOT NULL`
-  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v3(owner_key text, machine text, operation text, ticket text, result_url text, scope_id integer, lan_ready boolean)
+  await sql`CREATE OR REPLACE FUNCTION rf_local_frame_v4(owner_key text, machine text, operation text, ticket text, result_url text, scope_id integer, lan_ready boolean, cached_jobs jsonb)
 RETURNS jsonb LANGUAGE plpgsql AS $body$
 DECLARE
   node local_workers%ROWTYPE;
@@ -44,7 +45,7 @@ BEGIN
     ) THEN RETURN NULL; END IF;
     SELECT * INTO j FROM jobs q
       WHERE q.manifest->>'local_owner'=owner_key AND (
-        (scope_id<=0 AND q.provider='renderfarm' AND (lan_ready OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR
+        (scope_id<=0 AND q.provider='renderfarm' AND (operation <> 'claim' OR lan_ready OR cached_jobs ? q.job_number OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR
         (scope_id=-1 AND (q.provider='s3' OR (q.provider='aws' AND q.manifest->>'render_mode'='hybrid'))) OR
         (scope_id>0 AND q.provider='aws' AND q.id=scope_id))
       AND NOT coalesce(q.held_for_card,false) AND NOT coalesce(q.held_for_debt,false)
@@ -97,7 +98,7 @@ BEGIN
   END IF;
   SELECT q.* INTO j FROM jobs q JOIN tasks x ON x.job_id=q.id WHERE x.rf_ticket=ticket AND x.worker_host=machine
     AND q.manifest->>'local_owner'=owner_key AND q.status='running'
-    AND ((scope_id<=0 AND q.provider='renderfarm' AND (lan_ready OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR (scope_id=-1 AND (q.provider='s3' OR (q.provider='aws' AND q.manifest->>'render_mode'='hybrid')))
+    AND ((scope_id<=0 AND q.provider='renderfarm' AND (operation <> 'claim' OR lan_ready OR cached_jobs ? q.job_number OR q.manifest->>'storage' IS DISTINCT FROM 'lan')) OR (scope_id=-1 AND (q.provider='s3' OR (q.provider='aws' AND q.manifest->>'render_mode'='hybrid')))
       OR (scope_id>0 AND q.provider='aws' AND q.id=scope_id)) FOR UPDATE OF q;
   IF NOT FOUND THEN RETURN NULL; END IF;
   SELECT * INTO t FROM tasks WHERE job_id=j.id AND rf_ticket=ticket AND status='running'
@@ -209,7 +210,18 @@ async function workerRequest(user:{sub:string},data:Record<string,any>,scope:num
         !/^lan:\/\/sha256\/[a-f0-9]{64}$/.test(data.url) && !/^https:\/\/[a-z0-9-]+\.public\.blob\.vercel-storage\.com\//i.test(data.url))) {
       return NextResponse.json({}, {status:400})
     }
-    const [row] = await sql`SELECT rf_local_frame_v3(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''},${scope},${data.lanReady===true || data.lan===true}) AS result`
+    const [row] = await sql`SELECT
+      (SELECT json_build_object('task',id,'job',job_id,'start',started_at::text)
+       FROM tasks WHERE rf_ticket=${ticket} AND worker_host=${host} AND status='running') AS attempt,
+      rf_local_frame_v4(${user.sub},${host},${data.action},${ticket},${data.action === 'finish' ? data.url : ''},${scope},${data.lanReady===true || data.lan===true},${JSON.stringify(Array.isArray(data.cachedJobs) ? data.cachedJobs.slice(0,256).filter((id:unknown)=>typeof id==='string' && /^RF-[0-9]{1,18}$/.test(id)) : [])}::jsonb) AS result`
+    // The statement snapshot captures the attempt before finish clears its ticket.
+    // Optional monitoring failures must never cause an accepted render to be retried.
+    if (row.result === true && row.attempt && ((data.action === 'renew' && data.telemetry) ||
+        (data.action === 'finish' && data.previewJpeg))) {
+      const {start,job,task} = row.attempt
+      try { await recordAttempt(start,job,task,data.action,data) }
+      catch { console.warn('Skipped optional render monitor update') }
+    }
     if(data.action!=='claim') return NextResponse.json({accepted:row.result===true})
     const job=row.result
     if(job?.manifest?.storage==='lan') job.storage='lan'

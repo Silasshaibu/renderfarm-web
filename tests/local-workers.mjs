@@ -1,3 +1,4 @@
+import sharp from 'sharp'
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import ts from 'typescript'
@@ -15,6 +16,17 @@ test('registration, eligibility, concurrent claims, heartbeats and offline statu
     CREATE TABLE tasks(id serial PRIMARY KEY, job_id int,frame_index int,frame_number int,start_frame int,end_frame int,
       status text,started_at timestamptz,completed_at timestamptz,worker_host text,output_url text,unique(job_id,frame_index))`)
   const modules={'next/server':{NextResponse:Response},'@/lib/db':{sql},'@/lib/auth-server':{verifyToken:async req=>req.user}}
+  modules.sharp={default:sharp}
+  function load(path) {
+    const out={}
+    const src=readFileSync(new URL(path,import.meta.url),'utf8')
+    new Function('require','exports',ts.transpileModule(src,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText)(k=>modules[k],out)
+    return out
+  }
+  modules['@/lib/render-monitor']=load('../lib/render-monitor.ts')
+  const monitor=load('../app/api/jobs/[jobNumber]/monitor/route.ts')
+  const view=(sub,search='')=>monitor.GET({user:sub?{sub}:null,nextUrl:new URL('https://example.test/'+search)},{params:Promise.resolve({jobNumber:'shared'})})
+  const previewJpeg=(await sharp({create:{width:20,height:20,channels:3,background:'#ff0000'}}).jpeg().toBuffer()).toString('base64')
   const source=readFileSync(new URL('../app/api/workers/route.ts',import.meta.url),'utf8')
   const handler={}
   new Function('require','exports',ts.transpileModule(source,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText)(k=>modules[k],handler)
@@ -51,17 +63,29 @@ test('registration, eligibility, concurrent claims, heartbeats and offline statu
   assert.deepEqual([a.frame,b.frame,a.threads,a.minutes,a.allowGpu],[11,12,2,5,false])
   assert.equal(await frame('A'),null)
   const url='https://test.public.blob.vercel-storage.com/'
-  assert.equal((await action('A','finish',{lease:b.lease,url:url+'12'})).accepted,false)
-  assert.equal((await action('B','finish',{lease:b.lease,url:url+'12'})).accepted,true)
-  assert.equal((await action('A','renew',{lease:a.lease})).accepted,true)
+  assert.equal((await action('A','finish',{lease:b.lease,previewJpeg,url:url+'12'})).accepted,false)
+  assert.equal((await view()).status,401)
+  assert.deepEqual(await (await view('1')).json(),[])
+  assert.equal((await action('B','finish',{lease:b.lease,previewJpeg,url:url+'12'})).accepted,true)
+  assert.equal((await action('A','renew',{lease:a.lease,telemetry:{gpuPct:96,stage:'Rendering',secret:'omit',sample:-1}})).accepted,true)
+  const rows=await (await view('1')).json()
+  assert.deepEqual(rows.map(r=>r.frame),[11,12])
+  assert.deepEqual(rows[0].metrics,{gpuPct:96,stage:'Rendering'})
+  assert.equal((await view('2','?frame=12')).status,404)
+  assert.deepEqual(await (await view('2')).json(),[])
+  const image=await view('1','?frame=12')
+  assert.equal(image.headers.get('cache-control'),'private, no-store')
+  assert.equal((await sharp(Buffer.from(await image.arrayBuffer())).metadata()).format,'jpeg')
   await pg.exec("UPDATE tasks SET rf_until=now()-interval '1 second' WHERE status='running'")
   const retry=await frame('B')
+  assert.deepEqual((await (await view('1')).json()).map(r=>r.frame),[12])
   assert.deepEqual([retry.frame,retry.attempt],[11,2])
   assert.equal((await action('A','finish',{lease:a.lease,url:url+'late'})).accepted,false)
   await action('B','fail',{lease:retry.lease})
   const third=await frame('A')
   assert.equal(third.attempt,3)
-  await action('A','finish',{lease:third.lease,url:url+'11'})
+  await action('A','finish',{lease:third.lease,previewJpeg,url:url+'11'})
+  assert.deepEqual((await (await view('1')).json()).filter(r=>r.preview).map(r=>r.frame),[11,12])
   assert.deepEqual(await sql`SELECT status,outputs FROM jobs WHERE job_number='shared'`,[{status:'success',outputs:[url+'11',url+'12']}])
   await sql`INSERT INTO jobs(job_number,manifest) VALUES ('broken',${m}::jsonb)`
   for(let i=0;i<3;i++) await action('A','fail',{lease:(await frame('A')).lease})
@@ -73,4 +97,11 @@ test('registration, eligibility, concurrent claims, heartbeats and offline statu
   assert.equal(await frame('A',{gpu:true}),null)
   assert.equal((await frame('B',{gpu:true})).jobNumber,'gpu')
   assert.equal(await poll('legacy',{gpu:true}),null)
+  const local=JSON.stringify({...JSON.parse(m),storage:'lan'})
+  await sql`INSERT INTO jobs(job_number,manifest) VALUES ('RF-0024',${local}::jsonb)`
+  assert.equal(await frame('A',{cachedJobs:['RF-0023']}),null)
+  const offline=await frame('A',{cachedJobs:['RF-0024']})
+  assert.equal(offline.jobNumber,'RF-0024')
+  assert.equal((await action('A','renew',{lease:offline.lease})).accepted,true)
+  assert.equal((await action('A','finish',{lease:offline.lease,url:'lan://sha256/'+'a'.repeat(64)})).accepted,true)
 })

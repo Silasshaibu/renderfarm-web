@@ -1,6 +1,7 @@
 'use client'
 
 import { use, useEffect, useState, useCallback, useMemo } from 'react'
+import RenderMonitor from '@/components/RenderMonitor'
 import Link from 'next/link'
 import { jobs as jobsApi, type ApiJob } from '@/lib/api'
 import { getToken, getUser } from '@/lib/auth'
@@ -784,6 +785,8 @@ export default function JobDetailPage({ params }: PageProps) {
         </div>
 
         <hr className="job-detail-divider" />
+
+        <RenderMonitor key={job.jobNumber} job={String(job.jobNumber)} live={job.status === "running"} />
 
         {/* ── Task table ────────────────────────────────────────────────── */}
         <div className="flex items-center justify-between mb-3">

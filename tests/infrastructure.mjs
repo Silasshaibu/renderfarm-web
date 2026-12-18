@@ -58,6 +58,7 @@ test('private storage, scoped worker leases, EC2 budgets, outage recovery and au
   for(const name of ['config','storage','ec2','preview']){
     mocks['./'+name]=mocks['@/lib/infra/'+name]=load('lib/infra/'+name)
   }
+  mocks['@/lib/render-monitor']=load('lib/render-monitor')
   const ec=mocks['./ec2'],store=mocks['./storage']
   const sha256='a'.repeat(64),spec={action:'asset',sha256,size:10}
   const asset=await store.transfer('1',spec)
@@ -79,6 +80,8 @@ test('private storage, scoped worker leases, EC2 budgets, outage recovery and au
   await assert.rejects(ec.launch('1',1),/offline/)
   await ec.reconcile()
   await assert.rejects(ec.launch('2',1))
+  await assert.rejects(ec.launch('1',1),/Job budget exhausted/)
+  await pg.exec(`UPDATE jobs SET manifest=manifest || '{"budget_cents":100}'::jsonb`)
   const launches=await Promise.allSettled([ec.launch('1',1),ec.launch('1',1)])
   assert.equal(launches.filter(x=>x.status==='fulfilled').length,1)
   assert.equal(calls.length,1)
