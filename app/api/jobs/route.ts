@@ -225,6 +225,10 @@ export async function POST(req: NextRequest) {
   // local render worker can also see it — previously these top-level fields were only
   // read transiently for the GCP dispatch branch below and never survived to storage.
   const manifestObj: Record<string, unknown> = data.manifest ? { ...data.manifest } : {}
+  delete manifestObj.local_owner
+  if ((data.provider ?? 'renderfarm') === 'renderfarm' && manifestObj.layout === 'blender-tree-v1') {
+    manifestObj.local_owner = String(user.sub)
+  }
   if (data.chunk_size !== undefined && manifestObj.chunk_size === undefined) {
     manifestObj.chunk_size = data.chunk_size
   }
@@ -510,6 +514,10 @@ export async function PATCH(req: NextRequest) {
   }
 
   // manifest: merge new keys into existing jsonb (don't replace the whole object)
+  if (body.manifest && (Array.isArray(body.manifest) || typeof body.manifest !== 'object')) {
+    return NextResponse.json({ message: 'Expected manifest object' }, { status: 400 })
+  }
+  if (body.manifest) delete body.manifest.local_owner
   const manifestPatch = body.manifest ? JSON.stringify(body.manifest) : null
 
   const rows = await sql`
@@ -525,6 +533,7 @@ export async function PATCH(req: NextRequest) {
         priority           = COALESCE(${body.priority           ?? null}, priority),
         updated_at         = NOW()
     WHERE id = ${id}
+      AND (manifest->>'local_owner' IS NULL OR manifest->>'local_owner' = ${user.sub})
     RETURNING *
   `
 
