@@ -48,6 +48,8 @@ async function handleToken(req: NextRequest, owner: string) {
     const clientToken = await generateClientTokenFromReadWriteToken({
       token:           process.env.BLOB_READ_WRITE_TOKEN!,
       pathname,
+      // Multipart requests share one path-scoped token across all parts and completion.
+      validUntil: Date.now() + (Number(body.size_bytes) >= 32 * 1024 ** 2 ? 4 * 60 * 60 : 10 * 60) * 1000,
       addRandomSuffix: false,
     })
 
