@@ -2,7 +2,7 @@
 
 import Link from 'next/link'
 import { usePathname } from 'next/navigation'
-import { SUNBURST_RAYS } from '@/lib/sunburst'
+import RenderfarmMark from './RenderfarmMark'
 
 // ---------------------------------------------------------------------------
 // Nav item definition
@@ -103,24 +103,6 @@ const IconSupport = () => (
 )
 
 // ---------------------------------------------------------------------------
-// Sunburst logo — uses shared pre-computed rays from lib/sunburst.ts
-// ---------------------------------------------------------------------------
-const SunburstIcon = () => (
-  <svg width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
-    <circle cx="14" cy="14" r="5" className="sidebar-icon-fill" />
-    {SUNBURST_RAYS.map((ray, i) => (
-      <line key={i}
-        x1={ray.x1} y1={ray.y1}
-        x2={ray.x2} y2={ray.y2}
-        className="sidebar-icon-stroke"
-        strokeWidth={ray.thick ? 2 : 1.2}
-        strokeLinecap="round"
-      />
-    ))}
-  </svg>
-)
-
-// ---------------------------------------------------------------------------
 // Nav items
 // ---------------------------------------------------------------------------
 const NAV_ITEMS: NavItem[] = [
@@ -154,10 +136,7 @@ export default function Sidebar({ isOpen = false, onClose }: SidebarProps) {
     >
       {/* Logo row */}
       <div className="flex items-center justify-between px-5 py-5 border-b border-white/5">
-        <div className="flex items-center gap-3">
-          <SunburstIcon />
-          <span className="sidebar-logo-text">CONDUCTOR</span>
-        </div>
+        <div className="text-lg"><RenderfarmMark /></div>
         {/* Close button — mobile only */}
         {onClose && (
           <button

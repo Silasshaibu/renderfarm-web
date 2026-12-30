@@ -162,7 +162,7 @@ export default function CalculatorPage() {
 
       {/* Main card */}
       <div className="calc-card">
-        <h2 className="text-lg font-semibold text-white mb-6">Conductor Pricing Calculator</h2>
+        <h2 className="text-lg font-semibold text-white mb-6">Renderfarm Pricing Calculator</h2>
 
         {/* 3-column panel grid */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">

@@ -491,11 +491,11 @@ function PagBtn({ label, ariaLabel, onClick, disabled = false, active = false }:
   return (
     <button type="button" onClick={onClick} disabled={disabled}
       aria-label={ariaLabel} aria-current={active ? 'page' : undefined}
-      className={['px-3 py-1.5 rounded text-xs font-medium transition-colors border',
+      className={['px-3 min-h-10 rounded text-xs font-medium transition-colors border focus-visible:outline focus-visible:outline-amber-300',
         isWord ? 'min-w-[80px]' : 'min-w-[28px]',
         active ? 'bg-blue-600 border-blue-600 text-white'
-          : disabled ? 'border-white/5 text-gray-700 cursor-not-allowed bg-transparent'
-          : 'border-white/10 text-gray-400 hover:text-white hover:border-white/20 hover:bg-white/5',
+          : disabled ? 'border-white/10 text-gray-500 cursor-not-allowed bg-white/[.02]'
+          : 'border-blue-400/50 text-blue-200 bg-blue-500/10 hover:bg-blue-500/20',
       ].join(' ')}>
       {label}
     </button>
@@ -688,7 +688,7 @@ export default function JobsTable({ jobs, onActionDone }: JobsTableProps) {
       )}
 
       {/* ── Table ────────────────────────────────────────────────────────── */}
-      <div className="jobs-table-wrap" role="region" aria-label="Jobs list">
+      <div className="jobs-table-wrap" tabIndex={0} role="region" aria-label="Jobs list">
         <table className="w-full text-sm border-collapse">
           <thead>
             <tr className="jobs-thead-row">
@@ -764,19 +764,19 @@ export default function JobsTable({ jobs, onActionDone }: JobsTableProps) {
             </>
           )}
         </span>
-        <nav aria-label="Table pagination" className="flex items-center gap-2">
+        <nav aria-label="Jobs pagination" className="flex flex-wrap items-center gap-2">
           <PagBtn label="Previous" ariaLabel="Previous page"
-            disabled={safePage === 1} onClick={() => setPage(p => p - 1)} />
+            disabled={safePage === 1} onClick={() => setPage(safePage - 1)} />
           <div className="flex items-center gap-1.5 text-sm text-gray-400">
             <span>Page</span>
             <input type="number" min={1} max={totalPages} value={safePage}
               aria-label="Current page"
-              onChange={e => { const v = Number(e.target.value); if (v >= 1 && v <= totalPages) setPage(v) }}
+              onChange={e => { const v = Number(e.target.value); if (Number.isInteger(v) && v >= 1 && v <= totalPages) setPage(v) }}
               className="table-input w-12 px-2 py-1 text-center text-gray-200 text-sm" />
             <span>of {totalPages}</span>
           </div>
           <PagBtn label="Next" ariaLabel="Next page"
-            disabled={safePage === totalPages} onClick={() => setPage(p => p + 1)} />
+            disabled={safePage === totalPages} onClick={() => setPage(safePage + 1)} />
         </nav>
       </div>
 

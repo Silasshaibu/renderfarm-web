@@ -153,13 +153,13 @@ function ShotGridModal({ initial, projects, onClose, onSave, saving }: SgModalPr
         </div>
 
         <div className="flex flex-col gap-4">
-          {/* Conductor Project */}
+          {/* Renderfarm Project */}
           <div>
-            <label htmlFor="sg-project" className="enterprise-field-label">Conductor Project</label>
+            <label htmlFor="sg-project" className="enterprise-field-label">Renderfarm Project</label>
             {projects.length > 0 ? (
               <select id="sg-project" value={conductorProject}
                 onChange={e => setConductorProject(e.target.value)}
-                className="calc-input px-3 py-2 w-full" title="Select Conductor project">
+                className="calc-input px-3 py-2 w-full" title="Select Renderfarm project">
                 <option value="">— Select project —</option>
                 {projects.map(p => <option key={p} value={p}>{p}</option>)}
               </select>
@@ -361,12 +361,7 @@ function ShotGridTab() {
       <h2 className="enterprise-section-title mb-3">ShotGrid Configurations</h2>
 
       <p className="text-sm text-gray-400 mb-5">
-        Adding a ShotGrid configuration allows Conductor to push events to your ShotGrid instance
-        to be used with the ShotGrid Event Daemon. Please see the{' '}
-        <a href="https://docs.conductortech.com/integrations/shotgrid/"
-          target="_blank" rel="noopener noreferrer"
-          className="text-blue-400 hover:underline">docs</a>{' '}
-        for more details.
+        Choose a Renderfarm project and enter the connection details for your ShotGrid instance.
       </p>
 
       {loading ? (
@@ -376,7 +371,7 @@ function ShotGridTab() {
           <table className="w-full text-sm border-collapse">
             <thead>
               <tr className="jobs-thead-row">
-                {['Conductor Project','ShotGrid Project Id','ShotGrid Host','ShotGrid Script Name','ShotGrid API Key',''].map(h => (
+                {['Renderfarm Project','ShotGrid Project Id','ShotGrid Host','ShotGrid Script Name','ShotGrid API Key',''].map(h => (
                   <th key={h} className="jobs-th enterprise-th-titlecase">{h}</th>
                 ))}
               </tr>
@@ -567,7 +562,7 @@ function StudioManagementTab() {
         </div>
         <p className="text-sm text-gray-400 mb-4">
           The environment variables below will be provided as default values on all integrated
-          Conductor submitters for supported DCCs.
+          Renderfarm submitters for supported DCCs.
         </p>
         <div className="mb-3">
           <GrayBtn label="Add" onClick={addEnvRow} />

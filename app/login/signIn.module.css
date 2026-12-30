@@ -1,0 +1,78 @@
+.page {
+  min-height: 100vh;
+  min-height: 100svh;
+  display: grid;
+  place-items: center;
+  grid-template-columns: minmax(0, 1fr);
+  padding: clamp(16px, 5vw, 56px);
+  background:
+    radial-gradient(ellipse at 50% 0, #12406955, transparent 65%),
+    linear-gradient(90deg, #94c8ff08 1px, transparent 1px),
+    linear-gradient(#94c8ff08 1px, transparent 1px), #090f18;
+  background-size: auto, 48px 48px, 48px 48px, auto;
+  color: #f4f8ff;
+}
+.card {
+  width: min(100%, 460px);
+  padding: clamp(20px, 5vw, 36px);
+  background: #111c2b;
+  border: 1px solid #304258;
+  border-radius: 14px;
+  box-shadow: 0 20px 64px #0005;
+  font-size: 1rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.brand { font-size: 1.375rem; margin-bottom: 24px; }
+.card h1 { font-weight: 650; font-size: 1.875rem; line-height: 1.2; letter-spacing: -.03em; margin-bottom: 6px; }
+.card p { color: #c3cedd; }
+.intro { margin-bottom: 24px; }
+.card label { font-weight: 600; display: block; }
+.card a, .password button { color: #8ad1ff; font-weight: 550; }
+.card a { text-decoration: underline; text-underline-offset: 3px; }
+.card a:hover, .password button:hover { color: white; }
+.card :is(a, button, input, [role="alert"]):focus-visible {
+  outline: 3px solid #8ad1ff;
+  outline-offset: 3px;
+}
+.card input {
+  display: block;
+  margin-top: 7px;
+  width: 100%;
+  font-size: 1rem;
+  min-height: 46px;
+  padding: 10px 12px;
+  background: #09121f;
+  border: 1px solid #698098;
+  color: white;
+  color-scheme: dark;
+  border-radius: 6px;
+}
+.row { margin-top: 18px; display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; }
+.row a, .password button, .divider { font-size: .9375rem; }
+.password { position: relative; }
+.password input { padding-right: 4.75rem; }
+.password button { position: absolute; inset: 1px 1px 1px auto; width: 4.5rem; border-radius: 5px; }
+.submit {
+  width: 100%;
+  min-height: 48px;
+  margin-top: 24px;
+  padding: 10px;
+  font-weight: 650;
+  color: white;
+  background: #1461cb;
+  border-radius: 6px;
+}
+.submit:hover:enabled { background: #1669dd; }
+.submit:disabled { background: #334d70; cursor: wait; }
+.divider { display: flex; align-items: center; gap: 14px; color: #b5c3d5; margin: 18px 0; }
+.divider::before, .divider::after { content: ""; height: 1px; background: #42556a; flex: 1; }
+.google { min-height: 40px; text-align: center; }
+.google > div { width: 100%; }
+.card .error { background: #391e29; color: #ffd3d7; padding: 12px; border-left: 3px solid #ff8d98; margin-bottom: 20px; }
+.register { margin-top: 24px; text-align: center; }
+@media (max-width: 420px) {
+  .page { padding: 12px; }
+  .card { padding: 22px 16px; }
+  .brand { margin-bottom: 18px; }
+}

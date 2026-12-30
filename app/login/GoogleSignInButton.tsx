@@ -1,10 +1,8 @@
 'use client'
 
 import { useEffect, useRef, useState } from 'react'
-import { useRouter } from 'next/navigation'
-import { setToken } from '@/lib/auth'
+import s from './signIn.module.css'
 
-// Minimal typing for the Google Identity Services global
 interface GoogleCredentialResponse { credential: string }
 interface GoogleAccountsId {
   initialize: (cfg: { client_id: string; callback: (r: GoogleCredentialResponse) => void }) => void
@@ -17,84 +15,66 @@ declare global {
   }
 }
 
-export default function GoogleSignInButton({ port }: { port: string | null }) {
-  const router = useRouter()
-  const divRef = useRef<HTMLDivElement>(null)
-  const [error, setError] = useState('')
-  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID
-
+export default function GoogleSignInButton({ clientId, onCredential }: {
+  clientId: string
+  onCredential: (credential: string) => void
+}) {
+  const host = useRef<HTMLDivElement>(null)
+  const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
   useEffect(() => {
-    if (!clientId) return
-
-    const handleCredential = async (response: GoogleCredentialResponse) => {
-      setError('')
+    const el = host.current
+    if (!el) return
+    let active = true
+    let width = 0
+    let observer: ResizeObserver | undefined
+    const fail = () => { if (active) setState('failed') }
+    const timeout = window.setTimeout(fail, 12000)
+    function init() {
+      const id = window.google?.accounts?.id
+      if (!active || !id || !el) return fail()
       try {
-        const referralCode = typeof window !== 'undefined'
-          ? localStorage.getItem('rf_referral') ?? undefined
-          : undefined
-        const res = await fetch('/api/auth/google', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ credential: response.credential, referralCode, clientType: port ? 'electron' : 'web' }),
-        })
-        const data = await res.json()
-        if (!res.ok) throw new Error(data.message ?? 'Google sign-in failed')
-
-        setToken(data.access_token, data.user)
-
-        if (port) {
-          window.location.href = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(data.access_token)}&email=${encodeURIComponent(data.user.email)}`
-        } else {
-          router.push('/')
+        id.initialize({ client_id: clientId, callback: r => { if (active) onCredential(r.credential) } })
+        const draw = () => {
+          const next = Math.min(400, el.clientWidth)
+          if (!next || width === next) return
+          width = next
+          el.replaceChildren()
+          id.renderButton(el, { theme: 'outline', size: 'large', text: 'signin_with',
+            shape: 'rectangular', width, logo_alignment: 'center' })
+          window.clearTimeout(timeout)
+          setState('ready')
         }
-      } catch (e) {
-        setError(e instanceof Error ? e.message : 'Google sign-in failed')
+        draw()
+        observer = new ResizeObserver(draw)
+        observer.observe(el)
+      } catch { fail() }
+    }
+    const existing = document.getElementById('google-gsi-script')
+    const script = existing ?? document.createElement('script')
+    if (window.google?.accounts?.id) init()
+    else {
+      script.addEventListener('load', init)
+      script.addEventListener('error', fail)
+      if (!existing && script instanceof HTMLScriptElement) {
+        script.id = 'google-gsi-script'
+        script.src = 'https://accounts.google.com/gsi/client'
+        script.async = true
+        document.body.appendChild(script)
       }
     }
-
-    const init = () => {
-      if (!window.google || !divRef.current) return
-      window.google.accounts.id.initialize({
-        client_id: clientId,
-        callback: handleCredential,
-      })
-      window.google.accounts.id.renderButton(divRef.current, {
-        theme: 'filled_blue',
-        size: 'large',
-        text: 'signin_with',
-        shape: 'rectangular',
-        width: 320,
-        logo_alignment: 'center',
-      })
+    return () => {
+      active = false
+      window.clearTimeout(timeout)
+      script.removeEventListener('load', init)
+      script.removeEventListener('error', fail)
+      observer?.disconnect()
     }
+  }, [clientId, onCredential])
 
-    // Load the GIS script once
-    const existing = document.getElementById('google-gsi-script')
-    if (existing) {
-      init()
-    } else {
-      const script = document.createElement('script')
-      script.id = 'google-gsi-script'
-      script.src = 'https://accounts.google.com/gsi/client'
-      script.async = true
-      script.defer = true
-      script.onload = init
-      document.body.appendChild(script)
-    }
-  }, [clientId, port, router])
-
-  if (!clientId) {
-    return (
-      <p className="text-xs text-gray-500 text-center">
-        Google sign-in is not configured.
-      </p>
-    )
-  }
-
-  return (
-    <div className="flex flex-col items-center gap-2">
-      <div ref={divRef} />
-      {error && <p className="text-red-400 text-xs">{error}</p>}
-    </div>
-  )
+  return <div className={s.google}>
+    <div ref={host} />
+    {state !== 'ready' && <p role="status">{state === 'failed'
+      ? 'Google sign-in is unavailable. Reload the page to retry or use email below.'
+      : 'Loading Google sign-in…'}</p>}
+  </div>
 }

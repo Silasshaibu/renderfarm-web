@@ -193,9 +193,10 @@ export default function JobsPage() {
   refetchRef.current = refetch
 
   useEffect(() => {
+    if (error === 'Unauthorized') return
     const timer = setInterval(() => { refetchRef.current() }, 5000)
     return () => clearInterval(timer)
-  }, [])
+  }, [error])
 
   const mappedJobs   = useMemo(() => (data ?? []).map(mapJob), [data])
   const runningCount = mappedJobs.filter(j => j.status === 'running').length
@@ -224,6 +225,14 @@ export default function JobsPage() {
 
   if (!isLoggedIn() && !loading) return null
 
+  if (error === 'Unauthorized') return (
+    <div role="alert" className="rounded border border-amber-400/40 p-4">
+      <h1 className="font-semibold">Sign in again to view Jobs</h1>
+      <p className="my-2">The server could not verify your session. Check the account you use for this project.</p>
+      <a className="text-blue-300 underline" href="/login">Sign in</a>
+    </div>
+  )
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-start justify-between gap-4 flex-wrap">
@@ -234,10 +243,10 @@ export default function JobsPage() {
               {runningCount > 0 ? (
                 <span className="jobs-running-chip">
                   <span className="jobs-running-dot" aria-hidden="true" />
-                  {runningCount} Running Instance{runningCount !== 1 ? 's' : ''}
+                  {runningCount} Running Job{runningCount !== 1 ? 's' : ''}
                 </span>
               ) : (
-                <span className="jobs-idle-chip">No running instances</span>
+                <span className="jobs-idle-chip">No running jobs</span>
               )}
             </div>
           )}

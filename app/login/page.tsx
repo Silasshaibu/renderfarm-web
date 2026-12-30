@@ -1,5 +1,6 @@
-// Server Component — reads searchParams on the server (Next.js 16: searchParams is a Promise)
 import LoginForm from './LoginForm'
+
+export const metadata = { title: 'Sign in · Renderfarm' }
 
 export default async function LoginPage({
   searchParams,

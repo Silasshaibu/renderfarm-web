@@ -1,147 +1,124 @@
 'use client'
 
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { setToken } from '@/lib/auth'
+import RenderfarmMark from '@/components/RenderfarmMark'
 import GoogleSignInButton from './GoogleSignInButton'
-import s from './login.module.css'
+import s from './signIn.module.css'
 
-interface Props {
-  port: string | null   // passed from the Server Component — already read server-side
-}
+type Method = 'email' | 'google'
 
-export default function LoginForm({ port }: Props) {
+export default function LoginForm({ port }: { port: string | null }) {
   const router = useRouter()
+  const [visible, setVisible] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState<Method | null>(null)
+  const [success, setSuccess] = useState(false)
+  const [setup, setSetup] = useState(false)
+  const alert = useRef<HTMLParagraphElement>(null)
+  const pending = useRef(false)
+  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID
 
-  const [email,    setEmail]    = useState('')
-  const [password, setPassword] = useState('')
-  const [error,    setError]    = useState('')
-  const [loading,  setLoading]  = useState(false)
-  const [success,  setSuccess]  = useState(false)
+  useEffect(() => { if (error) alert.current?.focus() }, [error])
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const signIn = useCallback(async (method: Method, fields: Record<string, string>) => {
+    if (pending.current) return
+    pending.current = true
+    setBusy(method)
     setError('')
-    setLoading(true)
-
     try {
-      const res = await fetch('/api/auth/login', {
-        method:  'POST',
+      const google = method === 'google'
+      const referralCode = google ? localStorage.getItem('rf_referral') ?? undefined : undefined
+      const res = await fetch(google ? '/api/auth/google' : '/api/auth/login', {
+        method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify({ email, password, clientType: port ? 'electron' : 'web' }),
+        body: JSON.stringify({ ...fields, referralCode, clientType: port ? 'electron' : 'web' }),
       })
-
       const data = await res.json()
-      if (!res.ok) throw new Error(data.message ?? 'Login failed')
-
+      if (!res.ok || !data.access_token || !data.user?.email) {
+        pending.current = false
+        setError(data.message === 'Invalid credentials'
+          ? 'Check your email and password and try again.'
+          : data.message || 'Sign-in failed. Please try again.')
+        return
+      }
       setToken(data.access_token, data.user)
       setSuccess(true)
-
-      // If the account requires 2FA but the user hasn't set it up, show a notice
-      // before redirecting (full TOTP implementation is a future milestone).
-      if (data.requires2faSetup) {
-        setError('Note: your account administrator requires two-factor authentication. Please contact support to complete 2FA setup.')
-        // Still allow login — just informational until TOTP is implemented
-      }
-
+      setSetup(!!data.requires2faSetup)
       if (port) {
-        // DCC plugin flow — redirect to Blender's local callback server
-        setTimeout(() => {
+        const handoff = () => {
           window.location.href = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(data.access_token)}&email=${encodeURIComponent(data.user.email)}`
-        }, 1500)
+        }
+        if (google) handoff()
+        else setTimeout(handoff, 1500)
       } else {
         router.push('/')
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Login failed')
+    } catch {
+      pending.current = false
+      setError('We couldn’t finish signing you in. Check your connection and try again.')
     } finally {
-      setLoading(false)
+      setBusy(null)
     }
+  }, [port, router])
+
+  const googleSignIn = useCallback((credential: string) => {
+    void signIn('google', { credential })
+  }, [signIn])
+
+  function submit(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault()
+    const fields = new FormData(e.currentTarget)
+    void signIn('email', { email: String(fields.get('email')).trim(), password: String(fields.get('password')) })
   }
 
   return (
-    <div className={s.page}>
-
-      {/* ── Hero ─────────────────────────────────────────────────────── */}
-      <div className={s.hero}>
-        <div className={s.logoRow}>
-          <div className={s.iconWrap}>
-            <svg width="36" height="36" viewBox="0 0 52 52" fill="none" aria-hidden="true">
-              <path d="M26 6 L31 19 L45 19 L34 28 L38 42 L26 33 L14 42 L18 28 L7 19 L21 19 Z" fill="#0ea5e9"/>
-            </svg>
+    <main className={s.page}>
+      <section className={s.card} aria-labelledby="sign-in-title">
+        <div className={s.brand}><RenderfarmMark /></div>
+        <h1 id="sign-in-title">{success ? 'Signed in' : port ? 'Connect Blender' : 'Sign in'}</h1>
+        {success ? (
+          <div role="status">
+            <p>{port ? 'Returning to Blender. Keep this tab open until Blender connects.' : 'Opening your jobs…'}</p>
+            {setup && <p>Your administrator requires two-factor authentication. Contact support to finish setup.</p>}
           </div>
-          <div className={s.wordmark}>
-            <span className={s.wordmarkSub}>CLOUD RENDERING</span>
-            <span className={s.wordmarkMain}>RENDERFARM</span>
-          </div>
-        </div>
-        <h1 className={s.heroTitle}>SIGN IN TO RENDERFARM</h1>
-      </div>
-
-      {/* ── Form panel ────────────────────────────────────────────────── */}
-      <div className={s.panel}>
-        <div className={s.box}>
-
-          {success ? (
-            <div className={s.pluginSuccess}>
-              <span className={s.pluginSuccessIcon}>&#9889;</span>
-              <p className={s.pluginSuccessTitle}>Signed in successfully!</p>
-              <p className={s.pluginSuccessHint}>
-                {port
-                  ? 'Sending token to Blender… you can close this tab.'
-                  : 'Redirecting to dashboard…'}
-              </p>
-            </div>
-          ) : (
-            <>
-              {error && <div className={s.error}>{error}</div>}
-
-              <form onSubmit={handleSubmit} className={s.form}>
-                <input
-                  name="email"
-                  type="email"
-                  required
-                  autoComplete="email"
-                  placeholder="Email"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                  className={s.input}
-                />
-                <input
-                  name="password"
-                  type="password"
-                  required
-                  autoComplete="current-password"
-                  placeholder="Password"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className={s.input}
-                />
-                <button type="submit" disabled={loading} className={s.submitBtn}>
-                  {loading ? 'SIGNING IN…' : 'SIGN IN'}
-                </button>
-              </form>
-
-              <a href="/forgot-password" className={s.forgot}>Forgot password?</a>
-
-              <div className={s.divider} />
-
-              <GoogleSignInButton port={port} />
-
-              <p className={s.registerLine}>
-                No Renderfarm account?{' '}
-                <a href="/register" className={s.registerLink}>Create a New Account »</a>
-              </p>
-
-              {/* Debug line — remove once Blender auth flow is confirmed working */}
-              <p className={s.debugLine}>
-                {port ? `Plugin mode · port ${port}` : 'Web mode'}
-              </p>
-            </>
-          )}
-
-        </div>
-      </div>
-    </div>
+        ) : (
+          <>
+            <p className={s.intro}>{port
+              ? 'Sign in with the Renderfarm account you want to use in Blender.'
+              : 'Sign in to manage your jobs and downloads.'}</p>
+            {error && <p role="alert" tabIndex={-1} ref={alert} className={s.error}>{error}</p>}
+            {clientId && <>
+              <div inert={!!busy}>
+                <GoogleSignInButton clientId={clientId} onCredential={googleSignIn} />
+              </div>
+              <div className={s.divider}>or use email</div>
+            </>}
+            <form onSubmit={submit} aria-busy={!!busy}>
+              <label htmlFor="login-email">Email address</label>
+              <input id="login-email" name="email" type="email" required autoComplete="email"
+                autoCapitalize="none" spellCheck={false} readOnly={!!busy} />
+              <div className={s.row}>
+                <label htmlFor="login-password">Password</label>
+                <a href="/forgot-password">Forgot password?</a>
+              </div>
+              <div className={s.password}>
+                <input id="login-password" name="password" type={visible ? 'text' : 'password'}
+                  required autoComplete="current-password" readOnly={!!busy} />
+                <button type="button" aria-controls="login-password" disabled={!!busy}
+                  aria-label={visible ? 'Hide password' : 'Show password'}
+                  onClick={() => setVisible(v => !v)}>{visible ? 'Hide' : 'Show'}</button>
+              </div>
+              <button type="submit" className={s.submit} disabled={!!busy}>
+                {busy ? 'Signing in…' : clientId ? 'Sign in with email' : 'Sign in'}
+              </button>
+              <span role="status" className="sr-only">{busy && 'Signing in…'}</span>
+            </form>
+            <p className={s.register}>New to Renderfarm? <a href="/register">Create an account</a></p>
+          </>
+        )}
+      </section>
+    </main>
   )
 }
