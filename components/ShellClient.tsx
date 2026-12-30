@@ -104,6 +104,7 @@ function UnderConstruction({ message }: { message: string }) {
 
 export default function ShellClient({ children }: { children: React.ReactNode }) {
   const pathname     = usePathname()
+  const barePage = AUTH_PATHS.includes(pathname) || pathname.startsWith('/cms')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [maintenance, setMaintenance] = useState<{ on: boolean; message: string } | null>(null)
   const superAdmin = isSuperAdminFromToken()
@@ -111,6 +112,9 @@ export default function ShellClient({ children }: { children: React.ReactNode })
   // Drop stale rows, dialogs and in-flight results together on account changes.
   const [session, reset] = useState(0)
   useEffect(() => {
+    // The layout persists across login. Same-tab token writes emit no storage
+    // event here, so take a fresh baseline whenever the shell becomes visible.
+    if (barePage) return
     let token = getToken()
     const sync = () => {
       const current = getToken()
@@ -124,7 +128,7 @@ export default function ShellClient({ children }: { children: React.ReactNode })
       window.removeEventListener('storage', sync)
       window.removeEventListener('focus', sync)
     }
-  }, [])
+  }, [barePage])
 
   useEffect(() => {
     const token = typeof window !== 'undefined' ? localStorage.getItem('rf_token') ?? '' : ''
@@ -137,7 +141,7 @@ export default function ShellClient({ children }: { children: React.ReactNode })
       .catch(() => null)
   }, [])
 
-  if (AUTH_PATHS.includes(pathname) || pathname.startsWith('/cms')) {
+  if (barePage) {
     return <>{children}</>
   }
 

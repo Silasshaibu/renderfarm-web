@@ -35,7 +35,7 @@ async function run(){
     title:'Fixture '+i, frames:'1-8',status:'running',taskCount:8,renderedTasks:2,viewerId:'1',
     manifest:{project:'Sample',assets:[]},provider:i===0?'gcp':'renderfarm',gcsScenePath:i===0?'fixture':'',
     createdAt:'2026-01-01',outputs:[],software:'blender',renderSettings:{chunk_size:1},costUsd:0}))
-  let token='fixture'
+  let token=null, pathname='/login'
   let unauthorized=false,listCalls=0,delayJobs=false
   window.fetch=async(url,opts={})=>{
     if(opts.method==='POST'){posts.push(url);throw Error('Unexpected write')}
@@ -52,7 +52,7 @@ async function run(){
   Object.defineProperty(window,'localStorage',{value:{getItem:key=>key==='rf_token'?token:null}})
   cache['@/lib/auth']={getToken:()=> token,isLoggedIn:()=>!!token,getUser:()=>({id:'1',email:'test@example.invalid'})}
   for(const name of ['Sidebar','WorkerStatus','ConnectBlender','AnnouncementBanner'])cache['./'+name]={default:()=>null}
-  cache['next/navigation']={usePathname:()=>'/',useRouter:()=>({push:p=>pushed.push(p)})}
+  cache['next/navigation']={usePathname:()=>pathname,useRouter:()=>({push:p=>pushed.push(p)})}
   cache['next/link']={default:'a'}
   cache['@/components/RenderMonitor']={default:()=>null}
   const show = async (detail,key)=>{
@@ -60,8 +60,31 @@ async function run(){
       {key,params:Promise.resolve({id:'RF-100',taskId:'0000'})})))
     await wait(400)
   }
+  // Keep the root layout mounted across client navigation. Same-tab writes
+  // do not dispatch storage events to their originating window.
+  async function signInHere(value,key){
+    pathname='/login'
+    root.render(React.createElement(require('@/components/ShellClient').default,null,'Login'))
+    await wait()
+    token=value
+    pathname='/'
+    await show(false,key)
+  }
   try{
-    await show(false,1)
+    await signInHere('fixture',10)
+    check(query('header').innerText.includes('First Studio')&&query('table'),'same-tab sign-in')
+    token=null;window.dispatchEvent(new StorageEvent('storage',{key:'rf_token',oldValue:'fixture'}))
+    await wait()
+    check(!query('table')&&!query('header').innerText.includes('Studio')&&pushed.includes('/login'),'logout immediately after same-tab login')
+    pushed.length=0
+    await signInHere('fixture',11)
+    await signInHere('changed',12)
+    const afterLogin=listCalls
+    window.dispatchEvent(new Event('focus'));await wait()
+    check(listCalls===afterLogin&&query('header').innerText.includes('Second Studio'),'focus preserves new session')
+    token='fixture';window.dispatchEvent(new StorageEvent('storage',{key:'rf_token',newValue:token}))
+    await wait(300)
+    check(listCalls===afterLogin+1&&query('table'),'switch back to prior account')
     check(query('header').innerText.includes('First Studio'),'initial greeting')
     const prev=()=>query('[aria-label="Previous page"]'), next=()=>query('[aria-label="Next page"]')
     check(prev()?.disabled && !next()?.disabled,'first')
