@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { usePathname } from 'next/navigation'
+import { getToken } from '@/lib/auth'
 import Sidebar from './Sidebar'
 import WorkerStatus from './WorkerStatus'
 import ConnectBlender from './ConnectBlender'
@@ -107,6 +108,24 @@ export default function ShellClient({ children }: { children: React.ReactNode })
   const [maintenance, setMaintenance] = useState<{ on: boolean; message: string } | null>(null)
   const superAdmin = isSuperAdminFromToken()
 
+  // Drop stale rows, dialogs and in-flight results together on account changes.
+  const [session, reset] = useState(0)
+  useEffect(() => {
+    let token = getToken()
+    const sync = () => {
+      const current = getToken()
+      if (current === token) return
+      token = current
+      reset(n => n + 1)
+    }
+    window.addEventListener('storage', sync)
+    window.addEventListener('focus', sync)
+    return () => {
+      window.removeEventListener('storage', sync)
+      window.removeEventListener('focus', sync)
+    }
+  }, [])
+
   useEffect(() => {
     const token = typeof window !== 'undefined' ? localStorage.getItem('rf_token') ?? '' : ''
     if (!token) return
@@ -128,7 +147,7 @@ export default function ShellClient({ children }: { children: React.ReactNode })
   }
 
   return (
-    <div className="shell-body flex min-h-screen">
+    <div key={session} className="shell-body flex min-h-screen">
 
       {sidebarOpen && (
         <div

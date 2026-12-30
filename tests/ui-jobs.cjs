@@ -9,7 +9,7 @@ for (const [name,path] of Object.entries({
   'react-dom':'react-dom/cjs/react-dom', 'react-dom/client':'react-dom/cjs/react-dom-client',
   scheduler:'scheduler/cjs/scheduler'
 })) add(name, read('node_modules/'+path+'.production.js'))
-for (const file of ['app/page.tsx','components/JobsTable.tsx','components/ProgressBar.tsx',
+for (const file of ['app/page.tsx','components/ShellClient.tsx','components/JobsTable.tsx','components/ProgressBar.tsx',
   'components/ReRenderModal.tsx','components/StatusBadge.tsx',
   'lib/utils/frames.ts','lib/api.ts','hooks/useApiFetch.ts']) {
   add('@/'+file.split('.')[0],ts.transpileModule(read(file),{fileName:file,compilerOptions:{
@@ -36,25 +36,33 @@ async function run(){
     manifest:{project:'Sample',assets:[]},provider:i===0?'gcp':'renderfarm',gcsScenePath:i===0?'fixture':'',
     createdAt:'2026-01-01',outputs:[],software:'blender',renderSettings:{chunk_size:1},costUsd:0}))
   let token='fixture'
-  let unauthorized=false,listCalls=0
+  let unauthorized=false,listCalls=0,delayJobs=false
   window.fetch=async(url,opts={})=>{
     if(opts.method==='POST'){posts.push(url);throw Error('Unexpected write')}
-    if(url==='/api/jobs'){listCalls++;return new Response(JSON.stringify(unauthorized?{message:'Unauthorized'}:jobs),{status:unauthorized?401:200})}
+    if(url==='/api/profile'){
+      const accountName=token==='fixture'?'First Studio':'Second Studio'
+      if(token==='changed')await wait(200)
+      return Response.json({accountName})
+    }
+    if(url==='/api/site-status')return Response.json({maintenanceMode:false})
+    if(url==='/api/jobs'){listCalls++;if(delayJobs)await wait(200);return new Response(JSON.stringify(unauthorized?{message:'Unauthorized'}:jobs),{status:unauthorized?401:200})}
     throw Error(url)
   }
   const React=require('react'), root=require('react-dom/client').createRoot(query('#root'))
   Object.defineProperty(window,'localStorage',{value:{getItem:key=>key==='rf_token'?token:null}})
   cache['@/lib/auth']={getToken:()=> token,isLoggedIn:()=>!!token,getUser:()=>({id:'1',email:'test@example.invalid'})}
-  cache['next/navigation']={useRouter:()=>({push:p=>pushed.push(p)})}
+  for(const name of ['Sidebar','WorkerStatus','ConnectBlender','AnnouncementBanner'])cache['./'+name]={default:()=>null}
+  cache['next/navigation']={usePathname:()=>'/',useRouter:()=>({push:p=>pushed.push(p)})}
   cache['next/link']={default:'a'}
   cache['@/components/RenderMonitor']={default:()=>null}
   const show = async (detail,key)=>{
-    root.render(React.createElement(require('@/app/page').default,
-      {key,params:Promise.resolve({id:'RF-100',taskId:'0000'})}))
+    root.render(React.createElement(require('@/components/ShellClient').default,null,React.createElement(require('@/app/page').default,
+      {key,params:Promise.resolve({id:'RF-100',taskId:'0000'})})))
     await wait(400)
   }
   try{
     await show(false,1)
+    check(query('header').innerText.includes('First Studio'),'initial greeting')
     const prev=()=>query('[aria-label="Previous page"]'), next=()=>query('[aria-label="Next page"]')
     check(prev()?.disabled && !next()?.disabled,'first')
     await click(next());check(!prev().disabled&&!next().disabled,'middle')
@@ -67,17 +75,32 @@ async function run(){
     unauthorized=true;await show(false,4);const count=listCalls
     await wait(5200)
     check(query('a[href="/login"]')&&!query('table')&&count===listCalls,'401 stops polling')
-    unauthorized=false;token='changed'
+    unauthorized=false;window.dispatchEvent(new Event('focus'));await wait()
+    check(!query('table')&&listCalls===count,'unchanged focus does not retry')
+    token='changed'
     window.dispatchEvent(new StorageEvent('storage',{key:'rf_token',newValue:token}))
-    await wait(350)
+    await wait(80)
+    check(!query('header').innerText.includes('First Studio'),'old greeting clears before profile returns')
+    await wait(270)
     check(listCalls===count+1&&query('table'),'other tab restores Jobs')
+    check(query('header').innerText.includes('Second Studio')&&!query('header').innerText.includes('First Studio'),'greeting switches with Jobs')
     await wait(5100)
     check(listCalls===count+2,'polling resumes')
     token='focus-change';window.dispatchEvent(new Event('focus'));await wait(300)
     check(listCalls===count+3&&query('table'),'focus detects missed change')
+    unauthorized=true;await show(false,7)
+    const stopped=listCalls
+    await click(button('Retry session'));await wait(5200)
+    check(listCalls===stopped+1&&!query('table')&&button('Retry session'),'rejected retry stays paused')
+    unauthorized=false;delayJobs=true;await click(button('Retry session'))
+    check(!query('a[href="/jobs/RF-100"]'),'no rows before server acceptance')
+    await wait(240);delayJobs=false
+    check(listCalls===stopped+2&&query('table'),'transient 401 manual recovery')
+    await wait(5100)
+    check(listCalls===stopped+3,'retry restarts polling')
     token=null;window.dispatchEvent(new StorageEvent('storage',{key:'rf_token'}))
     await wait()
-    check(!query('table')&&pushed.includes('/login'),'other tab logout')
+    check(!query('header').innerText.includes('Studio')&&!query('table')&&pushed.includes('/login'),'other tab logout')
     finish('PASS')
   }catch(e){finish(e.message+' '+e.stack.slice(0,180)+' '+document.body.innerText.slice(-1400,-800)+' '+document.body.innerText.slice(-180))}
 }

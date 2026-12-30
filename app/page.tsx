@@ -182,27 +182,12 @@ function CardRequiredBanner() {
 }
 
 export default function JobsPage() {
-  // Drop stale rows, dialogs and in-flight results together on account changes.
-  const [session, reset] = useState(0)
-  useEffect(() => {
-    let token = getToken()
-    const sync = () => {
-      const current = getToken()
-      if (current === token) return
-      token = current
-      reset(n => n + 1)
-    }
-    window.addEventListener('storage', sync)
-    window.addEventListener('focus', sync)
-    return () => {
-      window.removeEventListener('storage', sync)
-      window.removeEventListener('focus', sync)
-    }
-  }, [])
-  return <JobsSession key={session} />
+  // A manual retry must never expose cached rows while authorization is pending.
+  const [attempt, retry] = useState(0)
+  return <JobsSession key={attempt} retry={() => retry(n => n + 1)} />
 }
 
-function JobsSession() {
+function JobsSession({ retry }: { retry: () => void }) {
   const router = useRouter()
   const { data, loading, syncing, error, refetch } = useApiFetch(() => jobsApi.list())
 
@@ -251,6 +236,7 @@ function JobsSession() {
       <h1 className="font-semibold">Sign in again to view Jobs</h1>
       <p className="my-2">The server could not verify your session. Check the account you use for this project.</p>
       <a className="text-blue-300 underline" href="/login">Sign in</a>
+      <button type="button" className="ml-4 underline" onClick={retry}>Retry session</button>
     </div>
   )
 

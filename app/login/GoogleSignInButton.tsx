@@ -29,13 +29,17 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
     let observer: ResizeObserver | undefined
     const fail = () => { if (active) setState('failed') }
     let timeout = window.setTimeout(fail, 12000)
-    // Cross-origin frames can fire load even when their contents are blocked.
-    // Keep a fallback after renderButton returns, including on resize.
+    // A visible cross-origin frame is opaque. Show help only for an empty frame.
     const check = () => {
       if (!active) return
       const control = host.current?.querySelector('iframe, button, [role="button"]')
-      if (!control?.getBoundingClientRect().height) return fail()
-      setState(current => current === 'failed' ? current : 'help')
+      if (!control) return fail()
+      const rect = control.getBoundingClientRect()
+      if (!rect.height || !rect.width || getComputedStyle(control).visibility === 'hidden') return fail()
+      if (control instanceof HTMLIFrameElement && !control.srcdoc &&
+          (!control.src || control.src === 'about:blank')) {
+        setState(current => current === 'failed' ? current : 'help')
+      }
     }
     el.addEventListener('error', fail, true)
     function init() {

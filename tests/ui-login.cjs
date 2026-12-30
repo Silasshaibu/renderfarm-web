@@ -70,6 +70,8 @@ async function run(){
     check(q('h1').textContent==='Sign in'&&q('main').innerText.includes('Renderfarm'),'brand')
     check(q('#gis')&&q('section').scrollWidth<=q('section').clientWidth+1&&
       q('section').getBoundingClientRect().right<=innerWidth,'fits')
+    await wait(12100)
+    check(q('#gis')&&!q('main').innerText.includes('Google button missing?')&&!q('main').innerText.includes('unavailable'),'healthy Google stays quiet')
     check(q('label[for="login-email"]').control===q('#login-email')&&q('#login-password').labels.length===1,'labels')
     check(!q('form').checkValidity()&&q('#login-password').autocomplete==='current-password','validation')
     check(q('a[href="/forgot-password"]')&&q('a[href="/register"]'),'links')
@@ -128,6 +130,13 @@ async function run(){
     await mount()
     await wait(12100)
     check(q('main').innerText.includes('Google sign-in is unavailable')&&!q('button[type=submit]').disabled,'silent render timeout')
+    google.accounts.id.renderButton=el=>{
+      const frame=document.createElement('iframe')
+      frame.srcdoc='<button>Test provider</button>'
+      el.append(frame)
+    }
+    await mount();await wait(12100)
+    check(q('iframe')&&!q('main').innerText.includes('Google button missing?')&&!q('main').innerText.includes('unavailable'),'sized provider frame stays quiet')
     google.accounts.id.renderButton=el=>el.append(document.createElement('iframe'))
     await mount();await wait(12100)
     check(q('main').innerText.includes('Google button missing?')&&!q('button[type=submit]').disabled,'blank iframe fallback')
