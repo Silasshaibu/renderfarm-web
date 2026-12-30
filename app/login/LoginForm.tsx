@@ -18,15 +18,17 @@ export default function LoginForm({ port }: { port: string | null }) {
   const [setup, setSetup] = useState(false)
   const alert = useRef<HTMLParagraphElement>(null)
   const pending = useRef(false)
-  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID
+  const clientId = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID?.trim()
 
   useEffect(() => { if (error) alert.current?.focus() }, [error])
 
   const signIn = useCallback(async (method: Method, fields: Record<string, string>) => {
     if (pending.current) return
     pending.current = true
+    setVisible(false)
     setBusy(method)
     setError('')
+    let failure = 'Could not reach the sign-in service. Check your connection and try again.'
     try {
       const google = method === 'google'
       const referralCode = google ? localStorage.getItem('rf_referral') ?? undefined : undefined
@@ -35,29 +37,32 @@ export default function LoginForm({ port }: { port: string | null }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ...fields, referralCode, clientType: port ? 'electron' : 'web' }),
       })
+      failure = res.status === 429 ? 'Too many sign-in attempts. Wait before trying again.'
+        : res.status >= 500 ? 'The sign-in service is unavailable. Try again later.'
+        : 'The sign-in service returned an unexpected response. Please retry.'
       const data = await res.json()
-      if (!res.ok || !data.access_token || !data.user?.email) {
+      if (!res.ok || !data?.access_token || !data.user?.email) {
         pending.current = false
-        setError(data.message === 'Invalid credentials'
+        setError(data?.message === 'Invalid credentials'
           ? 'Check your email and password and try again.'
-          : data.message || 'Sign-in failed. Please try again.')
+          : typeof data?.message === 'string' && data.message ? data.message : failure)
         return
       }
+      failure = 'Could not save your session. Check browser storage settings and try again.'
       setToken(data.access_token, data.user)
-      setSuccess(true)
       setSetup(!!data.requires2faSetup)
       if (port) {
-        const handoff = () => {
-          window.location.href = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(data.access_token)}&email=${encodeURIComponent(data.user.email)}`
-        }
-        if (google) handoff()
-        else setTimeout(handoff, 1500)
+        failure = 'Signed in, but could not return to Blender. Restart sign-in from Blender.'
+        if (!google) await new Promise(resolve => setTimeout(resolve, 1500))
+        window.location.href = `http://127.0.0.1:${port}/callback?token=${encodeURIComponent(data.access_token)}&email=${encodeURIComponent(data.user.email)}`
       } else {
+        failure = 'Signed in, but Jobs could not open. Reload the page and try again.'
         router.push('/')
       }
+      setSuccess(true)
     } catch {
       pending.current = false
-      setError('We couldn’t finish signing you in. Check your connection and try again.')
+      setError(failure)
     } finally {
       setBusy(null)
     }
@@ -89,12 +94,12 @@ export default function LoginForm({ port }: { port: string | null }) {
               ? 'Sign in with the Renderfarm account you want to use in Blender.'
               : 'Sign in to manage your jobs and downloads.'}</p>
             {error && <p role="alert" tabIndex={-1} ref={alert} className={s.error}>{error}</p>}
-            {clientId && <>
+            {clientId ? <>
               <div inert={!!busy}>
                 <GoogleSignInButton clientId={clientId} onCredential={googleSignIn} />
               </div>
               <div className={s.divider}>or use email</div>
-            </>}
+            </> : <p className={s.intro}>Google sign-in is not configured. Use email below.</p>}
             <form onSubmit={submit} aria-busy={!!busy}>
               <label htmlFor="login-email">Email address</label>
               <input id="login-email" name="email" type="email" required autoComplete="email"

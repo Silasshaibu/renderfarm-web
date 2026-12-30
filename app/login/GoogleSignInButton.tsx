@@ -20,7 +20,7 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
   onCredential: (credential: string) => void
 }) {
   const host = useRef<HTMLDivElement>(null)
-  const [state, setState] = useState<'loading' | 'ready' | 'failed'>('loading')
+  const [state, setState] = useState<'loading' | 'ready' | 'failed' | 'help'>('loading')
   useEffect(() => {
     const el = host.current
     if (!el) return
@@ -28,7 +28,16 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
     let width = 0
     let observer: ResizeObserver | undefined
     const fail = () => { if (active) setState('failed') }
-    const timeout = window.setTimeout(fail, 12000)
+    let timeout = window.setTimeout(fail, 12000)
+    // Cross-origin frames can fire load even when their contents are blocked.
+    // Keep a fallback after renderButton returns, including on resize.
+    const check = () => {
+      if (!active) return
+      const control = host.current?.querySelector('iframe, button, [role="button"]')
+      if (!control?.getBoundingClientRect().height) return fail()
+      setState(current => current === 'failed' ? current : 'help')
+    }
+    el.addEventListener('error', fail, true)
     function init() {
       const id = window.google?.accounts?.id
       if (!active || !id || !el) return fail()
@@ -39,9 +48,12 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
           if (!next || width === next) return
           width = next
           el.replaceChildren()
-          id.renderButton(el, { theme: 'outline', size: 'large', text: 'signin_with',
-            shape: 'rectangular', width, logo_alignment: 'center' })
+          try {
+            id.renderButton(el, { theme: 'outline', size: 'large', text: 'signin_with',
+              shape: 'rectangular', width, logo_alignment: 'center' })
+          } catch { return fail() }
           window.clearTimeout(timeout)
+          timeout = window.setTimeout(check, 12000)
           setState('ready')
         }
         draw()
@@ -67,6 +79,7 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
       window.clearTimeout(timeout)
       script.removeEventListener('load', init)
       script.removeEventListener('error', fail)
+      el.removeEventListener('error', fail, true)
       observer?.disconnect()
     }
   }, [clientId, onCredential])
@@ -75,6 +88,7 @@ export default function GoogleSignInButton({ clientId, onCredential }: {
     <div ref={host} />
     {state !== 'ready' && <p role="status">{state === 'failed'
       ? 'Google sign-in is unavailable. Reload the page to retry or use email below.'
+      : state === 'help' ? 'Google button missing? Reload or use email below.'
       : 'Loading Google sign-in…'}</p>}
   </div>
 }

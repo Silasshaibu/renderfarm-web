@@ -182,6 +182,27 @@ function CardRequiredBanner() {
 }
 
 export default function JobsPage() {
+  // Drop stale rows, dialogs and in-flight results together on account changes.
+  const [session, reset] = useState(0)
+  useEffect(() => {
+    let token = getToken()
+    const sync = () => {
+      const current = getToken()
+      if (current === token) return
+      token = current
+      reset(n => n + 1)
+    }
+    window.addEventListener('storage', sync)
+    window.addEventListener('focus', sync)
+    return () => {
+      window.removeEventListener('storage', sync)
+      window.removeEventListener('focus', sync)
+    }
+  }, [])
+  return <JobsSession key={session} />
+}
+
+function JobsSession() {
   const router = useRouter()
   const { data, loading, syncing, error, refetch } = useApiFetch(() => jobsApi.list())
 
